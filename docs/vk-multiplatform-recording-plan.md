@@ -404,9 +404,15 @@ Bug propio detectado y corregido en el camino: al cablear `platform` como parám
 
 Tests: 61 → 64 casos (override con y sin archivo `vk_*.txt` presente, y que los 17 archivos reales existen en el repo).
 
+### Chequeo de conectividad y cola persistente de Piero (13 sep 2026)
+
+Nacieron directo del incidente real documentado más abajo. `check_piero_connectivity()` corre una vez al iniciar (`TwitchRecorder.run()`) si `PIERO_UPLOAD_ENABLED=true`; si el `ssh` de prueba falla, notifica `piero_connectivity_error` sin bloquear el arranque. `PieroPendingUploadQueue` (JSON en `PIERO_PENDING_QUEUE_PATH`) registra cada subida antes de comprimir y la borra solo al confirmar éxito; `recover_pending_piero_uploads()` corre una vez en `main()`, antes de arrancar el monitoreo, y retoma cualquier pendiente usando el recorder de la plataforma correcta (evita el bug de mezclar `TwitchRecorder`/`VkRecorder` que se cometió a mano esa noche).
+
+Tests: 64 → 76 casos (`PieroConnectivityCheckTests`, `PieroPendingUploadQueueTests`, `PieroRecoveryTests`, más dos tests nuevos en `PieroUploadIntegrationTests` para el ciclo alta/baja de la cola). En el camino se encontraron y corrigieron 2 bugs de aislamiento en tests propios que escribían sobre los archivos reales `logs/piero-pending-uploads.json`/manifiesto en vez de usar rutas temporales — quedaron limpios antes de cerrar.
+
 ## Pruebas existentes
 
-`test_vk_support.py` cubre actualmente 59 casos en nueve clases (`VkSupportTests`, `CleanupVkTests`, `ConcurrentIntegrationTests`, `ProcessingResilienceTests`, `MainWiringTests`, `PieroNamingTests`, `CompressionOnReadyTests`, `PieroUploadTests`, `PieroUploadIntegrationTests`). Los primeros 38 casos están detallados arriba; los 21 restantes cubren la Etapa 5 (nomenclatura y manifiesto de Piero, el callback `on_ready` de compresión en sus 4 escenarios, ssh/rsync/poster mockeados con manejo de errores, el toggle dedicado de notificación, y la elección de artefacto extremo a extremo) — ver el detalle en la sección "Etapa 5 implementada" más arriba.
+`test_vk_support.py` cubre actualmente 76 casos (ver actualizaciones posteriores más abajo para el detalle de las clases agregadas después de esta lista) en nueve clases (`VkSupportTests`, `CleanupVkTests`, `ConcurrentIntegrationTests`, `ProcessingResilienceTests`, `MainWiringTests`, `PieroNamingTests`, `CompressionOnReadyTests`, `PieroUploadTests`, `PieroUploadIntegrationTests`). Los primeros 38 casos están detallados arriba; los 21 restantes cubren la Etapa 5 (nomenclatura y manifiesto de Piero, el callback `on_ready` de compresión en sus 4 escenarios, ssh/rsync/poster mockeados con manejo de errores, el toggle dedicado de notificación, y la elección de artefacto extremo a extremo) — ver el detalle en la sección "Etapa 5 implementada" más arriba.
 
 1. VK desactivado por defecto;
 2. derivación del nombre del canal y aislamiento de rutas;
@@ -545,41 +551,76 @@ Criterio de salida: **cumplido**. `test_vk_support.py` (25 casos) verde y `py_co
 
 Criterio de salida: **cumplido con una salvedad documentada**. Flujo completo reproducible sin un directo real; falta la prueba de terminación abrupta del proceso, que solo tiene sentido contra el servicio real.
 
-### Etapa 3 — piloto real controlado
+### Etapa 3 — piloto real controlado  ✅ ocurrió el 12-13 sep 2026 (sin plan, en producción)
 
-- habilitar VK en el `.env` local/operativo sin imprimirlo;
-- mantener `VK_NOTIFICATIONS_ENABLED=false` inicialmente;
-- observar detección y una grabación real;
-- validar el MP4 original y procesado;
-- probar posteriormente simultaneidad Twitch/VK;
-- documentar tiempos, tamaños, CPU y cualquier error.
+- [x] VK habilitado, con `redbreake` como canal real (no era canal de prueba, como se creyó en un momento);
+- [x] `VK_NOTIFICATIONS_ENABLED` se mantuvo en `false` durante todo el incidente;
+- [x] detección y grabación real observadas — con hallazgos (ver "Incidente real" más abajo);
+- [x] MP4 original y procesado validados con faststart real (`ffprobe -v trace`, moov antes que mdat);
+- [x] Twitch + VK simultáneos: ocurrió de hecho (mismo directo "hagamos algo loco" en ambas plataformas a la vez).
 
-Criterio de salida: al menos un directo VK y uno simultáneo terminan con archivos reproducibles y sin afectar Twitch.
+Criterio de salida: cumplido, aunque no como piloto controlado sino como incidente real en producción — ver detalle abajo. Ambas plataformas terminaron con archivos reproducibles; VK requirió intervención manual por los hallazgos que siguen.
 
-### Etapa 4 — despliegue estable
+### Etapa 4 — despliegue estable  ✅ con un gotcha real corregido
 
-- actualizar el servicio/supervisor que ejecuta el downloader;
-- asegurar reinicio automático ante fallo fatal;
-- confirmar rutas persistentes y espacio libre;
-- habilitar notificaciones VK solo después del piloto;
-- actualizar versión y changelog si el repositorio los utiliza;
-- monitorear los primeros directos.
+- [x] LaunchAgent (`com.kala.stream-downloader`) confirmado como el servicio/supervisor, con `KeepAlive=true`/`RunAtLoad=true` — reinicio automático ante fallo fatal ya cubierto de fábrica por macOS;
+- [x] plist versionado en [deploy/com.kala.stream-downloader.plist](deploy/com.kala.stream-downloader.plist) (antes solo vivía en `~/Library/LaunchAgents/`, sin respaldo en el repo);
+- [x] rutas persistentes confirmadas (`/Users/gabriel/Lives/Records`, OneDrive, Piero);
+- [ ] notificaciones VK: siguen en `false`, pendiente de decisión del usuario, no bloqueante;
+- [x] **gotcha real encontrado y corregido (13-sep-2026)**: el `PATH` por defecto de un LaunchAgent no incluye Homebrew, y `ssh piero` depende de `cloudflared` (instalado por Homebrew) vía `ProxyCommand`. Sin el `PATH` correcto, todo `ssh`/`rsync` que lanza el downloader falla en silencio con `exit status 255` — la grabación y el procesado siguen funcionando normal, solo la subida a Piero falla, y no se nota sin revisar `logs/piero-upload.log`. Corregido agregando `EnvironmentVariables` con el `PATH` completo al plist. Ver `AGENTS.md` para el detalle y cómo reinstalar el LaunchAgent correctamente.
 
-Criterio de salida: proceso supervisado, observable y recuperable.
+Criterio de salida: cumplido. El proceso es supervisado y recuperable; el punto débil (conectividad a Piero) ahora además se verifica al iniciar (ver Etapa 5).
 
-### Etapa 5 — publicación automática al NAS  ✅ implementada (11 sep 2026), piloto real pendiente
+### Etapa 5 — publicación automática al NAS  ✅ implementada y ya probada en producción real (13 sep 2026)
 
 - [x] decidir el artefacto canónico a transferir (depende del tamaño: comprimido si corrió, procesado si no);
 - [x] ejecutar rsync únicamente cuando el archivo esté cerrado y estable (se dispara desde `on_ready`, después de que ffmpeg/HandBrake terminan);
 - [x] preservar nombre completo y sufijos (`piero_display_name()`, con `_vk` y `(N)`);
-- [x] aplicar faststart antes de publicar si el archivo elegido aún no lo tiene (ver la sección de faststart más arriba — ahora es incondicional);
+- [x] aplicar faststart antes de publicar si el archivo elegido aún no lo tiene (verificado con `ffprobe -v trace` en los dos archivos reales de esta noche — moov antes que mdat en ambos);
 - [x] generar portadas remotas solo después de rsync exitoso;
 - [x] no borrar el origen por un fallo de rsync o posters (nunca se toca `processed_file`/`compressed_target`, solo se copian);
 - [x] log claro y dedicado (`PIERO_UPLOAD_LOG_PATH`);
-- [~] reintento idempotente: el manifiesto evita renombrar subidas previas, pero **no hay reintento automático** si `rsync`/`ssh` fallan — hoy solo notifica `piero_upload_error` y queda ahí. Si se quiere reintento automático, es trabajo adicional no incluido todavía;
+- [x] **reintento tras reinicio (13-sep-2026)**: nueva `PieroPendingUploadQueue` (`PIERO_PENDING_QUEUE_PATH`) registra cada subida pendiente antes de comprimir y la borra recién al confirmar éxito. Al iniciar, el downloader retoma automáticamente cualquier pendiente — cubre tanto "se reinició a mitad de una compresión" como "la subida anterior falló y nunca se reintentó" (exactamente el caso real del 13-sep). Sigue sin haber reintento periódico *sin* reiniciar; se evaluó y se decidió no agregarlo por ahora (valor marginal bajo dado lo anterior + el chequeo de conectividad al iniciar);
+- [x] **chequeo de conectividad al iniciar (13-sep-2026)**: si `PIERO_UPLOAD_ENABLED=true`, `check_piero_connectivity()` prueba `ssh` al arrancar y notifica (`piero_connectivity_error`) si falla, en vez de descubrirlo horas después revisando logs;
 - [x] evitar que Twitch y VK intenten publicar el mismo destino (el manifiesto scopea por plataforma, y el sufijo `_vk` los distingue).
 
-Criterio de salida: código y tests completos (cumplido). Falta la prueba con un `ssh piero` real y al menos una subida real de un directo antes de activar `PIERO_UPLOAD_ENABLED=true` en producción — eso corresponde a un piloto dedicado de esta etapa, separado del piloto Twitch/VK de la Etapa 3.
+Criterio de salida: cumplido con evidencia real de producción, no solo tests — ver "Incidente real del 12-13 sep 2026" abajo.
+
+**Corregido (13-sep-2026):** `piero-upload-manifest.json` y la cola de pendientes ahora usan `fcntl.flock` (helper `locked_json_file()`) además del `threading.Lock()` existente — el primero protege entre PROCESOS distintos (el servicio automático + un script manual corriendo en paralelo, como pasó esa misma noche), el segundo entre threads del mismo proceso. Validado con un test real de 4 procesos del sistema operativo incrementando el mismo contador en paralelo sin perder ninguno de los 60 incrementos esperados (`CrossProcessLockingTests`).
+
+## Nombre limpio unificado — `TWITCH_CLEAN_ARTIFACT_NAMES` (13 sep 2026)
+
+Nació de revisar el incidente real de abajo con el usuario: el nombre limpio (`piero_display_name()`) solo se calculaba una vez, dentro de `upload_to_piero()`, justo antes de subir — ni el comprimido en `Upload/` ni la copia en OneDrive lo usaban, cada uno se quedaba con el nombre interno (con timestamp/sufijo `_compressed`). Eso rompía dos cosas que el usuario quería: (a) que OneDrive tuviera el mismo nombre limpio, y (b) que el archivo que agarra a mano para subir a Telegram también saliera limpio sin renombrar.
+
+Decisiones confirmadas:
+1. Nueva variable `TWITCH_CLEAN_ARTIFACT_NAMES`, **apagada por defecto** (patrón del resto del repo: nada cambia hasta activarla a mano).
+2. Siempre numerar, incluida la primera parte — `(1)`, `(2)`... sin caso especial. Cambio de `piero_display_name()` que aplica siempre, no solo con el flag activo (afecta también a quien ya tenía `PIERO_UPLOAD_ENABLED=true` sin este flag nuevo: sus subidas a Piero ahora también llevan `(1)` en vez de ir sin sufijo).
+
+Implementación: `_process_recording()` calcula el nombre limpio **una sola vez** (si el flag está activo) llamando a `build_piero_display_name()` — esa misma llamada ya incrementa el manifiesto, así que no hay riesgo de que comprimido/OneDrive/Piero pidan números de parte distintos para el mismo directo. Ese nombre se pasa como `output_name` a `compress_processed_file()` y `archive_processed_file()` (parámetro nuevo en ambos, opcional, `None` = comportamiento anterior), y como `display_name` a través de toda la cadena de subida a Piero (`upload_to_piero` → `run_piero_upload` → `_upload_to_piero`, y también se guarda en `PieroPendingUploadQueue` para que una recuperación tras reinicio use el mismo nombre en vez de pedir uno nuevo).
+
+Tests: 77 → 80 casos (`CleanArtifactNamesTests`: mismo nombre en los tres destinos, manifiesto incrementado una sola vez, comportamiento anterior intacto con el flag apagado).
+
+## Incidente real del 12-13 de septiembre de 2026 (piloto no planeado)
+
+`redbreake` salió en vivo en Twitch (`kalathraslolweapon`) y VK simultáneamente, mismo contenido ("hagamos algo loco"). Esto terminó siendo el piloto real de las Etapas 3 y 5, sin ventana planeada.
+
+**Resultado Twitch**: perfecto, sin cortes, un solo archivo (~4h07m).
+
+**Resultado VK**: se cortó en **13 segmentos** a lo largo de ~4 horas, con duraciones muy irregulares (3 minutos a más de 1 hora) y streamlink saliendo siempre con código 0 (salida "limpia", no un crash). Diagnóstico: muy probablemente inestabilidad de conexión/CDN del lado de VK, no un bug de este código — el monitor reaccionó correctamente cada vez, reiniciando la grabación apenas redetectó el directo. No se investiga más a fondo por decisión del usuario: prefiere volver a descargar manual desde VK cuando esto pase, en vez de automatizar una concatenación (los cortes dejan huecos reales de contenido, no son solo partición de archivo).
+
+**Bug encontrado — subidas a Piero rotas toda la noche**: las 13 subidas de VK fallaron (`ssh` exit 255) por el PATH del LaunchAgent sin Homebrew/`cloudflared` (ver Etapa 4). No se notó hasta revisar logs horas después — de ahí nace el chequeo de conectividad al iniciar (Etapa 5).
+
+**Recuperación manual esa noche**:
+- El usuario decidió descartar los 13 segmentos VK (no servían) y volver a descargar el directo completo directo desde VK.
+- Se limpiaron los 13 archivos de `recorded/vk/redbreake/` y `processed/vk/redbreake/` (20,9 GB liberados), más sus copias en OneDrive (las borró el usuario) — nada había llegado a Piero.
+- El archivo Twitch comprimido se subió a Piero manualmente (usando el código real vía un script `importlib`, no reinventando la lógica) porque el hilo automático que lo iba a disparar se perdió al reiniciar el servicio para aplicar el fix del PATH — exactamente el escenario que ahora cubre `PieroPendingUploadQueue`.
+- El archivo VK completo (descargado a mano por el usuario, 11.4 GB, colocado en `Upload/`) se comprimió y subió igual a mano.
+- **Bug propio cometido y corregido en el momento**: el primer intento de subir el VK usó `TwitchRecorder` en vez de `VkRecorder` — subió igual, pero sin sufijo `_vk` y chocando con el contador de partes de Twitch (terminó como `(2)` en vez de `_vk`). Se corrigió con un rename remoto en Piero (sin retransferir 4,5 GB), regenerando portadas, y ajustando a mano `piero-upload-manifest.json`. Queda documentado en `AGENTS.md` como advertencia para la próxima vez que se necesite una subida manual.
+- Verificación final: `ffprobe -v trace` sobre ambos archivos en Piero confirmó faststart correcto (moov antes que mdat) en los dos.
+
+**Hallazgo no relacionado, en otro repo**: la web de catálogo (`resubidos.lolweapon.com`) sirve el MP4 de Piero directo al navegador, y Cloudflare **no respeta Range requests para el archivo de 4.45 GB** (sí funciona para archivos chicos, confirmado comparando contra un poster de 98 KB) — límite conocido de Cloudflare para archivos grandes no cacheables. Explica por qué la reproducción tarda en arrancar. No es un bug de este repo; queda anotado, no se tocó.
+
+**Auditoría de faststart, septiembre completo (13-sep-2026)**: se corrió `audit_faststart.py` sobre `/archive/drive/2026/09 - SEPTIEMBRE` completo (herramientas en `/archive/faststart-tools/`, documentadas para el usuario ese mismo día). Resultado: **13/13 archivos reales en `FASTSTART_OK`**, incluidos los dos subidos esta noche — nada requirió conversión. Único hallazgo: un resto huérfano de una transferencia rsync interrumpida (`.rsync-partial/20260910_NARUTO AND COMPANY_1.mp4`, 10.8 MB, `SIN_MOOV` porque es un fragmento parcial, no un video completo) — inofensivo, no es un archivo real del catálogo, se deja anotado por si se quiere limpiar en algún momento.
 
 ## Estrategia de commit sugerida
 

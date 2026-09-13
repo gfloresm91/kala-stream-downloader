@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import logging
 import os
@@ -13,6 +14,8 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -45,6 +48,42 @@ def dated_archive_subfolder(present_date: str) -> Path:
     return Path(year) / f"{present_date[4:6]} - {SPANISH_MONTHS[month - 1]}"
 
 
+@contextmanager
+def locked_json_file(path: Path):
+    """Abre `path` bloqueado con `fcntl.flock` (exclusivo) durante todo el
+    ciclo lectura-modificación-escritura, para que dos PROCESOS distintos
+    (el servicio automático + un script manual, por ejemplo) nunca se pisen
+    escribiendo el mismo JSON a la vez. El `threading.Lock` de cada clase
+    sigue haciendo falta aparte: protege threads dentro de un mismo proceso,
+    algo que `flock` no cubre (un proceso puede tomar su propio lock varias
+    veces sin bloquearse a sí mismo)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield handle
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _read_locked(handle) -> dict:
+    handle.seek(0)
+    content = handle.read()
+    if not content:
+        return {}
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        return {}
+
+
+def _write_locked(handle, data: dict) -> None:
+    handle.seek(0)
+    handle.truncate()
+    handle.write(json.dumps(data, indent=2, sort_keys=True))
+    handle.flush()
+
+
 class PieroUploadManifest:
     """Contador persistente de partes por (fecha, título, plataforma).
 
@@ -60,22 +99,60 @@ class PieroUploadManifest:
         self.path = path
 
     def next_part_number(self, key: str) -> int:
-        with self._lock:
-            counts = self._read()
+        with self._lock, locked_json_file(self.path) as handle:
+            counts = _read_locked(handle)
             count = counts.get(key, 0) + 1
             counts[key] = count
-            self._write(counts)
+            _write_locked(handle, counts)
             return count
 
-    def _read(self) -> dict:
-        try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {}
 
-    def _write(self, counts: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(counts, indent=2, sort_keys=True), encoding="utf-8")
+class PieroPendingUploadQueue:
+    """Registro de subidas a Piero en curso, para recuperarlas si el proceso
+    se reinicia mientras una compresión (u otra tarea) todavía está corriendo
+    y el hilo que iba a disparar la subida se pierde con el proceso viejo.
+
+    Cada entrada se agrega justo antes de arrancar la compresión/espera, y se
+    quita recién cuando la subida termina con éxito — así, si el proceso
+    muere en el medio, la entrada queda y se retoma al reiniciar.
+    """
+
+    _lock = threading.Lock()
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def add(
+        self,
+        *,
+        processed_file: str,
+        present_date: str,
+        stream_title: str,
+        platform: str,
+        display_name: Optional[str] = None,
+    ) -> str:
+        entry_id = uuid.uuid4().hex
+        with self._lock, locked_json_file(self.path) as handle:
+            entries = _read_locked(handle)
+            entries[entry_id] = {
+                "processed_file": processed_file,
+                "present_date": present_date,
+                "stream_title": stream_title,
+                "platform": platform,
+                "display_name": display_name,
+            }
+            _write_locked(handle, entries)
+        return entry_id
+
+    def remove(self, entry_id: str) -> None:
+        with self._lock, locked_json_file(self.path) as handle:
+            entries = _read_locked(handle)
+            entries.pop(entry_id, None)
+            _write_locked(handle, entries)
+
+    def all(self) -> dict:
+        with self._lock, locked_json_file(self.path) as handle:
+            return _read_locked(handle)
 
 
 def get_piero_logger(log_path: Path) -> logging.Logger:
@@ -96,7 +173,9 @@ def piero_display_name(
     present_date: str, stream_title: str, platform: str, part_number: int
 ) -> str:
     base = sanitize_name(f"{present_date}_{stream_title}")
-    part_suffix = f" ({part_number})" if part_number > 1 else ""
+    # Siempre se numera, incluida la primera parte — decisión confirmada el
+    # 13-sep-2026 para que el criterio sea uniforme sin caso especial.
+    part_suffix = f" ({part_number})"
     platform_suffix = "_vk" if platform == "vk" else ""
     return f"{base}{part_suffix}{platform_suffix}.mp4"
 
@@ -228,6 +307,11 @@ DEFAULT_TELEGRAM_TEMPLATES = {
         "Archivo: {artifact_name}\n"
         "Detalle: {details}"
     ),
+    "piero_connectivity_error": (
+        "No se pudo conectar a Piero al iniciar.\n"
+        "Las subidas van a fallar hasta que se resuelva.\n"
+        "Detalle: {details}"
+    ),
 }
 
 
@@ -313,12 +397,14 @@ class Config:
     archive_processed_path: Path | None
     archive_processed_mode: str
     archive_group_by_date: bool
+    clean_artifact_names: bool
     piero_upload_enabled: bool
     piero_ssh_alias: str
     piero_remote_base_path: str
     piero_poster_script_path: str
     piero_upload_log_path: Path
     piero_manifest_path: Path
+    piero_pending_queue_path: Path
     piero_public_base_url: str
     archive_public_url: str
     make_stream_folder: bool
@@ -421,6 +507,7 @@ class TwitchRecorder:
         self.recorded_root = self.cfg.root_path / "recorded" / self.cfg.username
         self.processed_root = self.cfg.root_path / "processed" / self.cfg.username
         self.piero_manifest = PieroUploadManifest(cfg.piero_manifest_path)
+        self.piero_pending_queue = PieroPendingUploadQueue(cfg.piero_pending_queue_path)
 
     def run(self) -> None:
         self.validate_config()
@@ -439,8 +526,10 @@ class TwitchRecorder:
         logging.info("VOD download: %s", self.cfg.download_vod)
         logging.info("Compress processed: %s", self.cfg.compress_processed_enabled)
         logging.info("Archive processed: %s", self.cfg.archive_processed_enabled)
+        logging.info("Piero upload: %s", self.cfg.piero_upload_enabled)
         logging.info("Refresh: %.1f segundos", self.cfg.refresh)
         self.log_telegram_templates_path()
+        self.check_piero_connectivity()
 
         if self.cfg.telegram_notify_startup:
             self.notify_template(
@@ -975,13 +1064,38 @@ class TwitchRecorder:
                 processed_file=processed_file,
                 processed_file_name=processed_file.name,
             )
+        # Un solo nombre limpio por directo, calculado acá y reusado en los
+        # tres destinos (comprimido, OneDrive, Piero) — evita pedir un número
+        # de parte distinto en cada uno. Ver docs/vk-multiplatform-recording-plan.md.
+        clean_name = None
+        if self.cfg.clean_artifact_names:
+            clean_name = self.build_piero_display_name(present_date, stream_title)
+
         piero_on_ready = None
         if self.cfg.piero_upload_enabled:
-            def piero_on_ready(artifact_path: Path) -> None:
-                self.upload_to_piero(artifact_path, present_date, stream_title)
+            pending_id = self.piero_pending_queue.add(
+                processed_file=str(processed_file),
+                present_date=present_date,
+                stream_title=stream_title,
+                platform=self.platform,
+                display_name=clean_name,
+            )
 
-        self.compress_processed_file(processed_file, on_ready=piero_on_ready)
-        self.archive_processed_file(processed_file, present_date)
+            def piero_on_ready(
+                artifact_path: Path,
+                _pending_id: str = pending_id,
+                _clean_name: Optional[str] = clean_name,
+            ) -> None:
+                self.upload_to_piero(
+                    artifact_path,
+                    present_date,
+                    stream_title,
+                    pending_id=_pending_id,
+                    display_name=_clean_name,
+                )
+
+        self.compress_processed_file(processed_file, on_ready=piero_on_ready, output_name=clean_name)
+        self.archive_processed_file(processed_file, present_date, output_name=clean_name)
         self.start_post_stream_tasks(
             processed_dir,
             processed_name,
@@ -1191,6 +1305,7 @@ class TwitchRecorder:
         self,
         processed_file: Path,
         on_ready: Optional[Callable[[Path], None]] = None,
+        output_name: Optional[str] = None,
     ) -> None:
         """Comprime en background si corresponde.
 
@@ -1199,6 +1314,11 @@ class TwitchRecorder:
         compresión (deshabilitada o bajo el umbral de tamaño), o el archivo
         comprimido una vez que HandBrake termina con éxito. Si HandBrake
         falla, se usa `processed_file` como respaldo (ya tiene faststart).
+
+        `output_name`, si se indica, reemplaza el nombre interno
+        `{stem}{sufijo}.mp4` por ese nombre completo (con extensión) — lo usa
+        `TWITCH_CLEAN_ARTIFACT_NAMES` para que el comprimido salga con el
+        mismo nombre limpio que se sube a Piero, sin recalcularlo dos veces.
         """
         if (
             not self.cfg.compress_processed_enabled
@@ -1229,7 +1349,11 @@ class TwitchRecorder:
         compress_root.mkdir(parents=True, exist_ok=True)
 
         compressed_target = self.make_safe_unique_file(
-            compress_root / f"{processed_file.stem}{self.cfg.compress_processed_suffix}{processed_file.suffix}"
+            compress_root
+            / (
+                output_name
+                or f"{processed_file.stem}{self.cfg.compress_processed_suffix}{processed_file.suffix}"
+            )
         )
         log_file = compressed_target.with_suffix(".handbrake.log")
 
@@ -1313,7 +1437,12 @@ class TwitchRecorder:
             # sigue siendo un artefacto válido para publicar.
             on_ready(processed_file)
 
-    def archive_processed_file(self, processed_file: Path, present_date: str) -> None:
+    def archive_processed_file(
+        self,
+        processed_file: Path,
+        present_date: str,
+        output_name: Optional[str] = None,
+    ) -> None:
         if not self.cfg.archive_processed_enabled or not self.cfg.archive_processed_path:
             return
 
@@ -1322,7 +1451,9 @@ class TwitchRecorder:
             archive_root = archive_root / dated_archive_subfolder(present_date)
         archive_root.mkdir(parents=True, exist_ok=True)
 
-        archive_target = self.make_safe_unique_file(archive_root / processed_file.name)
+        archive_target = self.make_safe_unique_file(
+            archive_root / (output_name or processed_file.name)
+        )
 
         if self.cfg.archive_processed_mode == "move":
             shutil.move(str(processed_file), str(archive_target))
@@ -1352,6 +1483,35 @@ class TwitchRecorder:
                 archive_public_url=self.cfg.archive_public_url,
             )
 
+    def check_piero_connectivity(self) -> None:
+        """Chequeo best-effort al iniciar: si PIERO_UPLOAD_ENABLED=true, confirma
+        que el ssh a Piero funciona. No bloquea el arranque ni detiene el
+        monitoreo si falla — solo deja evidencia clara en vez de que el
+        primer indicio del problema sea, horas después, una racha de
+        subidas fallidas en logs/piero-upload.log."""
+        if not self.cfg.piero_upload_enabled:
+            return
+
+        try:
+            subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.cfg.piero_ssh_alias, "echo ok"],
+                check=True,
+                capture_output=True,
+                timeout=15,
+            )
+            logging.info("Conectividad a Piero verificada correctamente.")
+        except Exception as exc:
+            logging.warning(
+                "No se pudo verificar conectividad a Piero al iniciar (%s). "
+                "Las subidas a Piero probablemente fallarán hasta que se resuelva.",
+                exc,
+            )
+            self.notify_template(
+                "piero_connectivity_error",
+                details=exc,
+                errors_only=True,
+            )
+
     def build_piero_display_name(self, present_date: str, stream_title: str) -> str:
         sanitized_title = sanitize_name(stream_title)
         key = f"{present_date}|{sanitized_title}|{self.platform}"
@@ -1359,25 +1519,39 @@ class TwitchRecorder:
         return piero_display_name(present_date, stream_title, self.platform, part_number)
 
     def upload_to_piero(
-        self, artifact_path: Path, present_date: str, stream_title: str
+        self,
+        artifact_path: Path,
+        present_date: str,
+        stream_title: str,
+        pending_id: Optional[str] = None,
+        display_name: Optional[str] = None,
     ) -> None:
         if not self.cfg.piero_upload_enabled:
             return
 
         worker = threading.Thread(
             target=self.run_piero_upload,
-            args=(artifact_path, present_date, stream_title),
+            args=(artifact_path, present_date, stream_title, pending_id, display_name),
             daemon=True,
             name=f"piero-upload-{self.cfg.username}",
         )
         worker.start()
 
     def run_piero_upload(
-        self, artifact_path: Path, present_date: str, stream_title: str
+        self,
+        artifact_path: Path,
+        present_date: str,
+        stream_title: str,
+        pending_id: Optional[str] = None,
+        display_name: Optional[str] = None,
     ) -> None:
         logger = get_piero_logger(self.cfg.piero_upload_log_path)
         try:
-            self._upload_to_piero(artifact_path, present_date, stream_title, logger)
+            self._upload_to_piero(
+                artifact_path, present_date, stream_title, logger, display_name=display_name
+            )
+            if pending_id is not None:
+                self.piero_pending_queue.remove(pending_id)
         except Exception as exc:
             logger.exception("Error subiendo a Piero: %s", exc)
             self.notify_template(
@@ -1393,11 +1567,14 @@ class TwitchRecorder:
         present_date: str,
         stream_title: str,
         logger: logging.Logger,
+        display_name: Optional[str] = None,
     ) -> None:
         if not artifact_path.is_file():
             raise FileNotFoundError(f"No existe el artefacto a subir: {artifact_path}")
 
-        display_name = self.build_piero_display_name(present_date, stream_title)
+        # Si ya se calculó antes (TWITCH_CLEAN_ARTIFACT_NAMES), se reusa tal
+        # cual — evita pedir un segundo número de parte para el mismo directo.
+        display_name = display_name or self.build_piero_display_name(present_date, stream_title)
         remote_dir = (
             f"{self.cfg.piero_remote_base_path}/"
             f"{dated_archive_subfolder(present_date).as_posix()}"
@@ -1964,6 +2141,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Organiza el archivado en <archive-processed-path>/AÑO/MM - MES según la fecha del directo.",
     )
     parser.add_argument(
+        "--clean-artifact-names",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("TWITCH_CLEAN_ARTIFACT_NAMES", False),
+        help=(
+            "Usa el mismo nombre limpio (fecha_titulo[_vk][ (N)].mp4) para el "
+            "comprimido, el archivado (OneDrive) y la subida a Piero, calculado "
+            "una sola vez por directo. Por defecto false: conserva los nombres "
+            "internos existentes."
+        ),
+    )
+    parser.add_argument(
         "--piero-upload-enabled",
         action=argparse.BooleanOptionalAction,
         default=env_bool("PIERO_UPLOAD_ENABLED", False),
@@ -1990,6 +2178,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--piero-manifest-path",
         default=os.getenv("PIERO_MANIFEST_PATH", "logs/piero-upload-manifest.json"),
         help="Registro persistente usado para nombrar partes correlativas y evitar resubidas.",
+    )
+    parser.add_argument(
+        "--piero-pending-queue-path",
+        default=os.getenv("PIERO_PENDING_QUEUE_PATH", "logs/piero-pending-uploads.json"),
+        help="Registro de subidas a Piero en curso, para recuperarlas si el proceso se reinicia antes de que terminen.",
     )
     parser.add_argument(
         "--piero-public-base-url",
@@ -2192,12 +2385,14 @@ def build_config(args: argparse.Namespace) -> Config:
         ),
         archive_processed_mode=args.archive_processed_mode,
         archive_group_by_date=args.archive_group_by_date,
+        clean_artifact_names=args.clean_artifact_names,
         piero_upload_enabled=args.piero_upload_enabled,
         piero_ssh_alias=args.piero_ssh_alias,
         piero_remote_base_path=args.piero_remote_base_path.rstrip("/"),
         piero_poster_script_path=args.piero_poster_script_path,
         piero_upload_log_path=resolve_project_path(args.piero_upload_log_path),
         piero_manifest_path=resolve_project_path(args.piero_manifest_path),
+        piero_pending_queue_path=resolve_project_path(args.piero_pending_queue_path),
         piero_public_base_url=args.piero_public_base_url.rstrip("/"),
         archive_public_url=args.archive_public_url,
         make_stream_folder=args.make_stream_folder,
@@ -2251,6 +2446,59 @@ def configure_logging(level: str) -> None:
     )
 
 
+def recover_pending_piero_uploads(recorders_by_platform: dict) -> None:
+    """Retoma subidas a Piero que quedaron a mitad de camino en un reinicio
+    anterior (ver PieroPendingUploadQueue). Se llama una vez al arrancar,
+    antes de que arranque el monitoreo normal."""
+    for recorder in recorders_by_platform.values():
+        if not recorder.cfg.piero_upload_enabled:
+            continue
+
+        pending = recorder.piero_pending_queue.all()
+        for entry_id, entry in pending.items():
+            if entry.get("platform") != recorder.platform:
+                continue
+
+            processed_file = Path(entry["processed_file"])
+            display_name = entry.get("display_name")
+            artifact = processed_file
+
+            if recorder.cfg.compress_processed_enabled and recorder.cfg.compress_processed_path:
+                # Si se usó TWITCH_CLEAN_ARTIFACT_NAMES, el comprimido en disco
+                # se llama display_name, no {stem}{sufijo} — hay que adivinar
+                # el nombre real que se habría usado en ese momento.
+                guessed_name = display_name or (
+                    f"{processed_file.stem}{recorder.cfg.compress_processed_suffix}"
+                    f"{processed_file.suffix}"
+                )
+                candidate = (
+                    recorder.cfg.compress_processed_path.expanduser().resolve() / guessed_name
+                )
+                if candidate.is_file():
+                    artifact = candidate
+
+            if not artifact.is_file():
+                logging.warning(
+                    "Recuperación Piero: no se encontró ni comprimido ni procesado para "
+                    "la subida pendiente %s (%s). Se descarta.",
+                    entry_id,
+                    entry,
+                )
+                recorder.piero_pending_queue.remove(entry_id)
+                continue
+
+            logging.info(
+                "Recuperando subida a Piero pendiente tras reinicio: %s", artifact
+            )
+            recorder.upload_to_piero(
+                artifact,
+                entry["present_date"],
+                entry["stream_title"],
+                pending_id=entry_id,
+                display_name=display_name,
+            )
+
+
 def run_vk_monitor(recorder: VkRecorder) -> None:
     while True:
         try:
@@ -2285,6 +2533,12 @@ def main() -> int:
             vk_worker.start()
 
         recorder = TwitchRecorder(cfg)
+
+        recorders_by_platform = {"twitch": recorder}
+        if cfg.vk_enabled:
+            recorders_by_platform["vk"] = vk_recorder
+        recover_pending_piero_uploads(recorders_by_platform)
+
         recorder.run()
         return 0
     except KeyboardInterrupt:

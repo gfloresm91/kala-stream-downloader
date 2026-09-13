@@ -1,0 +1,5 @@
+⚠️ No se pudo conectar a Piero al iniciar.
+
+Las subidas van a fallar hasta que se resuelva.
+
+Detalle: {details}

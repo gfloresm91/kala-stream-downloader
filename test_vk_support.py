@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -1086,20 +1087,22 @@ class _SyncThread:
 
 
 class PieroNamingTests(unittest.TestCase):
-    def test_single_part_twitch_has_no_suffix(self) -> None:
+    def test_single_part_twitch_still_gets_numbered_one(self) -> None:
+        # Decisión confirmada el 13-sep-2026: se numera siempre, incluida la
+        # primera parte, sin caso especial.
         self.assertEqual(
             downloader.piero_display_name(
                 "20260902", "MUSHOKU AND MOTTO ANIMES", "twitch", 1
             ),
-            "20260902_MUSHOKU AND MOTTO ANIMES.mp4",
+            "20260902_MUSHOKU AND MOTTO ANIMES (1).mp4",
         )
 
-    def test_single_part_vk_gets_vk_suffix(self) -> None:
+    def test_single_part_vk_gets_vk_suffix_after_the_number(self) -> None:
         self.assertEqual(
             downloader.piero_display_name(
                 "20260902", "MUSHOKU AND MOTTO ANIMES", "vk", 1
             ),
-            "20260902_MUSHOKU AND MOTTO ANIMES_vk.mp4",
+            "20260902_MUSHOKU AND MOTTO ANIMES (1)_vk.mp4",
         )
 
     def test_multi_part_twitch_gets_parenthesized_number(self) -> None:
@@ -1167,9 +1170,9 @@ class PieroNamingTests(unittest.TestCase):
             second = recorder.build_piero_display_name("20260902", "Mismo Titulo")
             other_day = recorder.build_piero_display_name("20260903", "Mismo Titulo")
 
-        self.assertEqual(first, "20260902_Mismo Titulo.mp4")
+        self.assertEqual(first, "20260902_Mismo Titulo (1).mp4")
         self.assertEqual(second, "20260902_Mismo Titulo (2).mp4")
-        self.assertEqual(other_day, "20260903_Mismo Titulo.mp4")
+        self.assertEqual(other_day, "20260903_Mismo Titulo (1).mp4")
 
 
 class CompressionOnReadyTests(unittest.TestCase):
@@ -1282,6 +1285,47 @@ class CompressionOnReadyTests(unittest.TestCase):
         self.assertEqual(received, [processed_file])
 
 
+class PieroConnectivityCheckTests(unittest.TestCase):
+    def test_skipped_when_piero_upload_disabled(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(temp_dir)
+            recorder = downloader.TwitchRecorder(cfg)
+
+            with patch.object(downloader.subprocess, "run") as run:
+                recorder.check_piero_connectivity()
+
+        run.assert_not_called()
+
+    def test_success_is_only_logged_no_notification(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(temp_dir, "--piero-upload-enabled")
+            recorder = downloader.TwitchRecorder(cfg)
+
+            with patch.object(downloader.subprocess, "run") as run, patch.object(
+                recorder, "notify_template"
+            ) as notify_template:
+                recorder.check_piero_connectivity()
+
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][0], "ssh")
+        notify_template.assert_not_called()
+
+    def test_failure_notifies_but_does_not_raise(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(temp_dir, "--piero-upload-enabled")
+            recorder = downloader.TwitchRecorder(cfg)
+
+            with patch.object(
+                downloader.subprocess,
+                "run",
+                side_effect=downloader.subprocess.CalledProcessError(255, "ssh"),
+            ), patch.object(recorder, "notify_template") as notify_template:
+                recorder.check_piero_connectivity()  # no debe lanzar
+
+        notify_template.assert_called_once()
+        self.assertEqual(notify_template.call_args.args[0], "piero_connectivity_error")
+
+
 class PieroUploadTests(unittest.TestCase):
     def test_noop_when_disabled(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -1328,7 +1372,7 @@ class PieroUploadTests(unittest.TestCase):
             self.assertEqual(
                 notify_template.call_args.kwargs["piero_public_url"],
                 "https://drive.kala-vods.com/2026/09%20-%20SEPTIEMBRE/"
-                "20260902_Mi%20Titulo.mp4",
+                "20260902_Mi%20Titulo%20%281%29.mp4",
             )
 
             self.assertTrue(log_path.is_file())
@@ -1360,7 +1404,7 @@ class PieroUploadTests(unittest.TestCase):
             done_call = notify_template.call_args
             display_name = done_call.kwargs["piero_file_name"]
 
-        self.assertEqual(display_name, "20260902_Mi Titulo.mp4")
+        self.assertEqual(display_name, "20260902_Mi Titulo (1).mp4")
         self.assertNotIn("compress", display_name.lower())
 
     def test_notify_piero_upload_toggle_is_independent_from_post_tasks(self) -> None:
@@ -1486,8 +1530,8 @@ class PieroUploadTests(unittest.TestCase):
             twitch_name = twitch.build_piero_display_name("20260902", "Mismo Titulo")
             vk_name = vk.build_piero_display_name("20260902", "Mismo Titulo")
 
-        self.assertEqual(twitch_name, "20260902_Mismo Titulo.mp4")
-        self.assertEqual(vk_name, "20260902_Mismo Titulo_vk.mp4")
+        self.assertEqual(twitch_name, "20260902_Mismo Titulo (1).mp4")
+        self.assertEqual(vk_name, "20260902_Mismo Titulo (1)_vk.mp4")
 
 
 class PieroUploadIntegrationTests(unittest.TestCase):
@@ -1499,6 +1543,8 @@ class PieroUploadIntegrationTests(unittest.TestCase):
             "--piero-upload-enabled",
             "--piero-manifest-path",
             str(Path(temp_dir) / "manifest.json"),
+            "--piero-pending-queue-path",
+            str(Path(temp_dir) / "pending.json"),
             "--piero-upload-log-path",
             str(Path(temp_dir) / "piero.log"),
             "--no-telegram-notify-post-tasks",
@@ -1523,8 +1569,8 @@ class PieroUploadIntegrationTests(unittest.TestCase):
         uploaded: list[Path] = []
 
         class _FakePopen:
-            def __init__(self, *args, **kwargs):
-                pass
+            def __init__(self, cmd, *args, **kwargs):
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(b"compressed")
 
             def wait(self):
                 return 0
@@ -1536,7 +1582,7 @@ class PieroUploadIntegrationTests(unittest.TestCase):
         ), patch.object(
             recorder, "start_post_stream_tasks"
         ), patch.object(
-            recorder, "upload_to_piero", side_effect=lambda path, *a: uploaded.append(path)
+            recorder, "upload_to_piero", side_effect=lambda path, *a, **k: uploaded.append(path)
         ), patch.object(
             downloader.subprocess, "Popen", side_effect=_FakePopen
         ), patch.object(
@@ -1570,6 +1616,487 @@ class PieroUploadIntegrationTests(unittest.TestCase):
 
         self.assertEqual(len(uploaded), 1)
         self.assertTrue(uploaded[0].name.endswith("_compressed.mp4"))
+
+    def test_registers_and_clears_the_pending_entry_on_successful_upload(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-manifest-path",
+                str(Path(temp_dir) / "manifest.json"),
+                "--piero-pending-queue-path",
+                str(Path(temp_dir) / "pending.json"),
+                "--piero-upload-log-path",
+                str(Path(temp_dir) / "piero.log"),
+                "--no-telegram-notify-post-tasks",
+                "--no-telegram-notify-errors",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.ensure_directories()
+            recorded_file = recorder.recorded_root / "20260902_clip.mp4"
+            recorded_file.write_bytes(b"raw")
+
+            with patch.object(
+                recorder, "run_ffmpeg_fix", side_effect=lambda i, o: o.write_bytes(b"fixed")
+            ), patch.object(recorder, "archive_processed_file"), patch.object(
+                recorder, "start_post_stream_tasks"
+            ), patch.object(downloader.subprocess, "run"), patch.object(
+                downloader.threading, "Thread", _SyncThread
+            ):
+                recorder._process_recording(
+                    recorded_file=recorded_file,
+                    live_info={"game_name": "Juego"},
+                    stream_title="Titulo",
+                    game_name="Juego",
+                    present_date="20260902",
+                    present_datetime="20260902_12h00m00s",
+                    stream_started_at=None,
+                    stream_finished_at=downloader.datetime.now(downloader.timezone.utc),
+                )
+
+            self.assertEqual(recorder.piero_pending_queue.all(), {})
+
+    def test_pending_entry_survives_a_failed_upload(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-manifest-path",
+                str(Path(temp_dir) / "manifest.json"),
+                "--piero-pending-queue-path",
+                str(Path(temp_dir) / "pending.json"),
+                "--piero-upload-log-path",
+                str(Path(temp_dir) / "piero.log"),
+                "--no-telegram-notify-post-tasks",
+                "--no-telegram-notify-errors",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.ensure_directories()
+            recorded_file = recorder.recorded_root / "20260902_clip.mp4"
+            recorded_file.write_bytes(b"raw")
+
+            with patch.object(
+                recorder, "run_ffmpeg_fix", side_effect=lambda i, o: o.write_bytes(b"fixed")
+            ), patch.object(recorder, "archive_processed_file"), patch.object(
+                recorder, "start_post_stream_tasks"
+            ), patch.object(
+                downloader.subprocess,
+                "run",
+                side_effect=downloader.subprocess.CalledProcessError(255, "ssh"),
+            ), patch.object(
+                downloader.threading, "Thread", _SyncThread
+            ):
+                recorder._process_recording(
+                    recorded_file=recorded_file,
+                    live_info={"game_name": "Juego"},
+                    stream_title="Titulo",
+                    game_name="Juego",
+                    present_date="20260902",
+                    present_datetime="20260902_12h00m00s",
+                    stream_started_at=None,
+                    stream_finished_at=downloader.datetime.now(downloader.timezone.utc),
+                )
+
+            self.assertEqual(len(recorder.piero_pending_queue.all()), 1)
+
+
+class CleanArtifactNamesTests(unittest.TestCase):
+    """TWITCH_CLEAN_ARTIFACT_NAMES (13-sep-2026): un solo nombre limpio,
+    calculado una vez, reusado en comprimido/OneDrive/Piero — en vez de que
+    cada destino calcule el suyo (y potencialmente pida un número de parte
+    distinto para el mismo directo)."""
+
+    def run_process_recording(self, temp_dir: str):
+        compress_dir = Path(temp_dir) / "compressed"
+        archive_dir = Path(temp_dir) / "onedrive"
+        cfg = build_test_config(
+            temp_dir,
+            "--clean-artifact-names",
+            "--piero-upload-enabled",
+            "--piero-manifest-path",
+            str(Path(temp_dir) / "manifest.json"),
+            "--piero-pending-queue-path",
+            str(Path(temp_dir) / "pending.json"),
+            "--piero-upload-log-path",
+            str(Path(temp_dir) / "piero.log"),
+            "--compress-processed-enabled",
+            "--compress-processed-path",
+            str(compress_dir),
+            "--compress-processed-preset-file",
+            str(Path(temp_dir) / "preset.json"),
+            "--compress-processed-preset-name",
+            "Fast 1080p60",
+            "--archive-processed-enabled",
+            "--archive-processed-path",
+            str(archive_dir),
+            "--no-telegram-notify-post-tasks",
+            "--no-telegram-notify-errors",
+        )
+        recorder = downloader.TwitchRecorder(cfg)
+        recorder.ensure_directories()
+        recorded_file = recorder.recorded_root / "20260902_clip.mp4"
+        recorded_file.write_bytes(b"raw")
+
+        uploaded: list[tuple] = []
+
+        class _FakePopen:
+            def __init__(self, cmd, *args, **kwargs):
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(b"compressed")
+
+            def wait(self):
+                return 0
+
+        with patch.object(
+            recorder, "run_ffmpeg_fix", side_effect=lambda i, o: o.write_bytes(b"fixed")
+        ), patch.object(
+            recorder,
+            "upload_to_piero",
+            side_effect=lambda path, *a, **k: uploaded.append((path, k)),
+        ), patch.object(
+            downloader.subprocess, "Popen", side_effect=_FakePopen
+        ), patch.object(
+            downloader.threading, "Thread", _SyncThread
+        ):
+            recorder._process_recording(
+                recorded_file=recorded_file,
+                live_info={"game_name": "Juego"},
+                stream_title="Titulo",
+                game_name="Juego",
+                present_date="20260902",
+                present_datetime="20260902_12h00m00s",
+                stream_started_at=None,
+                stream_finished_at=downloader.datetime.now(downloader.timezone.utc),
+            )
+
+        compressed = list(compress_dir.glob("*.mp4"))
+        archived = list(archive_dir.glob("*.mp4"))
+        return compressed, archived, uploaded, recorder
+
+    def test_compressed_onedrive_and_piero_share_the_exact_same_name(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            compressed, archived, uploaded, _ = self.run_process_recording(temp_dir)
+
+        self.assertEqual(len(compressed), 1)
+        self.assertEqual(len(archived), 1)
+        self.assertEqual(len(uploaded), 1)
+
+        expected = "20260902_Titulo (1).mp4"
+        self.assertEqual(compressed[0].name, expected)
+        self.assertEqual(archived[0].name, expected)
+        upload_path, upload_kwargs = uploaded[0]
+        self.assertEqual(upload_path.name, expected)
+        self.assertEqual(upload_kwargs.get("display_name"), expected)
+
+    def test_manifest_is_only_incremented_once_per_stream(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            _, _, _, recorder = self.run_process_recording(temp_dir)
+
+            manifest_content = json.loads(
+                recorder.cfg.piero_manifest_path.read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(manifest_content, {"20260902|Titulo|twitch": 1})
+
+    def test_disabled_by_default_keeps_the_old_internal_names(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            compress_dir = Path(temp_dir) / "compressed"
+            archive_dir = Path(temp_dir) / "onedrive"
+            cfg = build_test_config(
+                temp_dir,
+                # sin --clean-artifact-names: debe conservar el comportamiento anterior
+                "--compress-processed-enabled",
+                "--compress-processed-path",
+                str(compress_dir),
+                "--compress-processed-preset-file",
+                str(Path(temp_dir) / "preset.json"),
+                "--compress-processed-preset-name",
+                "Fast 1080p60",
+                "--archive-processed-enabled",
+                "--archive-processed-path",
+                str(archive_dir),
+                "--no-telegram-notify-post-tasks",
+                "--no-telegram-notify-errors",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.ensure_directories()
+            recorded_file = recorder.recorded_root / "20260902_clip.mp4"
+            recorded_file.write_bytes(b"raw")
+
+            class _FakePopen:
+                def __init__(self, cmd, *args, **kwargs):
+                    Path(cmd[cmd.index("-o") + 1]).write_bytes(b"compressed")
+
+                def wait(self):
+                    return 0
+
+            with patch.object(
+                recorder, "run_ffmpeg_fix", side_effect=lambda i, o: o.write_bytes(b"fixed")
+            ), patch.object(downloader.subprocess, "Popen", side_effect=_FakePopen), patch.object(
+                downloader.threading, "Thread", _SyncThread
+            ):
+                recorder._process_recording(
+                    recorded_file=recorded_file,
+                    live_info={"game_name": "Juego"},
+                    stream_title="Titulo",
+                    game_name="Juego",
+                    present_date="20260902",
+                    present_datetime="20260902_12h00m00s",
+                    stream_started_at=None,
+                    stream_finished_at=downloader.datetime.now(downloader.timezone.utc),
+                )
+
+            compressed = list(compress_dir.glob("*.mp4"))
+            archived = list(archive_dir.glob("*.mp4"))
+
+        self.assertEqual(len(compressed), 1)
+        self.assertEqual(len(archived), 1)
+        # Nombre interno de siempre, no el limpio de Piero:
+        self.assertTrue(compressed[0].name.endswith("_compressed.mp4"))
+        self.assertNotEqual(archived[0].name, "20260902_Titulo (1).mp4")
+
+
+class CrossProcessLockingTests(unittest.TestCase):
+    """Concurrencia real entre PROCESOS del sistema operativo (no threads),
+    para validar que el fcntl.flock agregado el 13-sep-2026 realmente evita
+    perder incrementos cuando dos procesos escriben el mismo manifiesto a la
+    vez — el escenario real que motivó el fix (servicio automático + script
+    manual corriendo en paralelo)."""
+
+    WORKER_SCRIPT = """
+import importlib.util, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("kala_stream_download", sys.argv[1])
+downloader = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = downloader
+spec.loader.exec_module(downloader)
+
+manifest = downloader.PieroUploadManifest(Path(sys.argv[2]))
+for _ in range(int(sys.argv[3])):
+    manifest.next_part_number("clave-compartida")
+"""
+
+    def test_next_part_number_survives_concurrent_processes_without_losing_increments(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temp_dir:
+            script_path = Path(temp_dir) / "worker.py"
+            script_path.write_text(self.WORKER_SCRIPT, encoding="utf-8")
+            manifest_path = Path(temp_dir) / "manifest.json"
+
+            increments_per_process = 15
+            process_count = 4
+
+            processes = [
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(script_path),
+                        str(MODULE_PATH),
+                        str(manifest_path),
+                        str(increments_per_process),
+                    ]
+                )
+                for _ in range(process_count)
+            ]
+
+            for proc in processes:
+                returncode = proc.wait(timeout=30)
+                self.assertEqual(returncode, 0)
+
+            manifest = downloader.PieroUploadManifest(manifest_path)
+            final_count = json.loads(manifest_path.read_text(encoding="utf-8"))[
+                "clave-compartida"
+            ]
+
+        self.assertEqual(final_count, increments_per_process * process_count)
+
+
+class PieroPendingUploadQueueTests(unittest.TestCase):
+    def test_add_returns_id_and_remove_clears_it(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            queue = downloader.PieroPendingUploadQueue(Path(temp_dir) / "pending.json")
+
+            entry_id = queue.add(
+                processed_file="/tmp/x.mp4",
+                present_date="20260902",
+                stream_title="Titulo",
+                platform="twitch",
+            )
+            self.assertEqual(len(queue.all()), 1)
+
+            queue.remove(entry_id)
+            self.assertEqual(queue.all(), {})
+
+    def test_multiple_entries_and_persists_across_instances(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "pending.json"
+            first = downloader.PieroPendingUploadQueue(path)
+            id_a = first.add(
+                processed_file="/tmp/a.mp4",
+                present_date="20260902",
+                stream_title="A",
+                platform="twitch",
+            )
+            first.add(
+                processed_file="/tmp/b.mp4",
+                present_date="20260902",
+                stream_title="B",
+                platform="vk",
+            )
+
+            second = downloader.PieroPendingUploadQueue(path)
+            self.assertEqual(len(second.all()), 2)
+
+            second.remove(id_a)
+            self.assertEqual(len(first.all()), 1)
+
+
+class PieroRecoveryTests(unittest.TestCase):
+    def test_recovers_using_compressed_file_when_it_exists(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            compress_dir = Path(temp_dir) / "compressed"
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-pending-queue-path",
+                str(Path(temp_dir) / "pending.json"),
+                "--compress-processed-enabled",
+                "--compress-processed-path",
+                str(compress_dir),
+                "--compress-processed-preset-file",
+                str(Path(temp_dir) / "preset.json"),
+                "--compress-processed-preset-name",
+                "Fast 1080p60",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            processed_file = Path(temp_dir) / "20260902_clip.mp4"
+            processed_file.write_bytes(b"raw")
+            compress_dir.mkdir(parents=True, exist_ok=True)
+            compressed_file = compress_dir / "20260902_clip_compressed.mp4"
+            compressed_file.write_bytes(b"compressed")
+
+            entry_id = recorder.piero_pending_queue.add(
+                processed_file=str(processed_file),
+                present_date="20260902",
+                stream_title="Titulo",
+                platform="twitch",
+            )
+
+            uploaded = []
+            with patch.object(
+                recorder, "upload_to_piero", side_effect=lambda *a, **k: uploaded.append((a, k))
+            ):
+                downloader.recover_pending_piero_uploads({"twitch": recorder})
+
+        self.assertEqual(len(uploaded), 1)
+        args, kwargs = uploaded[0]
+        self.assertEqual(args[0], compressed_file.resolve())
+        self.assertEqual(kwargs.get("pending_id"), entry_id)
+
+    def test_recovers_using_processed_file_when_no_compressed_output_exists(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-pending-queue-path",
+                str(Path(temp_dir) / "pending.json"),
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            processed_file = Path(temp_dir) / "20260902_clip.mp4"
+            processed_file.write_bytes(b"raw")
+
+            recorder.piero_pending_queue.add(
+                processed_file=str(processed_file),
+                present_date="20260902",
+                stream_title="Titulo",
+                platform="twitch",
+            )
+
+            uploaded = []
+            with patch.object(
+                recorder, "upload_to_piero", side_effect=lambda *a, **k: uploaded.append(a[0])
+            ):
+                downloader.recover_pending_piero_uploads({"twitch": recorder})
+
+        self.assertEqual(uploaded, [processed_file])
+
+    def test_discards_entry_when_neither_file_exists(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-pending-queue-path",
+                str(Path(temp_dir) / "pending.json"),
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            missing = Path(temp_dir) / "does-not-exist.mp4"
+
+            recorder.piero_pending_queue.add(
+                processed_file=str(missing),
+                present_date="20260902",
+                stream_title="Titulo",
+                platform="twitch",
+            )
+
+            with patch.object(recorder, "upload_to_piero") as upload_to_piero:
+                downloader.recover_pending_piero_uploads({"twitch": recorder})
+
+            upload_to_piero.assert_not_called()
+            self.assertEqual(recorder.piero_pending_queue.all(), {})
+
+    def test_ignores_entries_belonging_to_a_different_platform(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-pending-queue-path",
+                str(Path(temp_dir) / "pending.json"),
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            )
+            twitch = downloader.TwitchRecorder(cfg)
+            vk = downloader.VkRecorder(cfg)
+
+            processed_file = Path(temp_dir) / "vk_20260902_clip.mp4"
+            processed_file.write_bytes(b"raw")
+            twitch.piero_pending_queue.add(
+                processed_file=str(processed_file),
+                present_date="20260902",
+                stream_title="Titulo",
+                platform="vk",
+            )
+
+            with patch.object(twitch, "upload_to_piero") as twitch_upload, patch.object(
+                vk, "upload_to_piero", side_effect=lambda *a, **k: None
+            ) as vk_upload:
+                downloader.recover_pending_piero_uploads({"twitch": twitch, "vk": vk})
+
+        twitch_upload.assert_not_called()
+        vk_upload.assert_called_once()
+
+    def test_skipped_entirely_when_piero_upload_disabled(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-pending-queue-path",
+                str(Path(temp_dir) / "pending.json"),
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.piero_pending_queue.add(
+                processed_file=str(Path(temp_dir) / "x.mp4"),
+                present_date="20260902",
+                stream_title="Titulo",
+                platform="twitch",
+            )
+
+            with patch.object(recorder, "upload_to_piero") as upload_to_piero:
+                downloader.recover_pending_piero_uploads({"twitch": recorder})
+
+            upload_to_piero.assert_not_called()
+            # No estaba habilitado: la entrada se deja tal cual, no se descarta.
+            self.assertEqual(len(recorder.piero_pending_queue.all()), 1)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.kala.stream-downloader</string>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/gabriel/Developer/kala-apps/kala-stream-downloader</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/gabriel/Developer/kala-apps/kala-stream-downloader/.venv/bin/python</string>
+    <string>/Users/gabriel/Developer/kala-apps/kala-stream-downloader/kala-stream-download.py</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/gabriel/Developer/kala-apps/kala-stream-downloader/logs/kala-stream-downloader.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/gabriel/Developer/kala-apps/kala-stream-downloader/logs/kala-stream-downloader.log</string>
+</dict>
+</plist>

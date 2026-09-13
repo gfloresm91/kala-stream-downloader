@@ -50,6 +50,7 @@ Si necesitas escribir llaves literales en un mensaje, escápalas duplicándolas:
 | `fatal_error.txt` | Cuando ocurre un error fatal del script. | `{channel}`, `{details}` |
 | `piero_upload_done.txt` | Cuando la subida a Piero (rsync) termina correctamente. | `{platform}`, `{piero_file_name}`, `{piero_remote_dir}`, `{piero_public_url}` |
 | `piero_upload_error.txt` | Cuando falla la subida a Piero (no cuando solo falla la portada). | `{platform}`, `{artifact_name}`, `{details}` |
+| `piero_connectivity_error.txt` | Al iniciar, si `PIERO_UPLOAD_ENABLED=true` y el `ssh` de prueba a Piero falla. | `{details}` |
 
 ## Placeholders usados actualmente
 
@@ -82,6 +83,7 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `fatal_error.txt` | `{channel}`, `{details}` |
 | `piero_upload_done.txt` | `{platform}`, `{piero_file_name}`, `{piero_public_url}` |
 | `piero_upload_error.txt` | `{platform}`, `{artifact_name}`, `{details}` |
+| `piero_connectivity_error.txt` | `{details}` |
 
 ## Significado de placeholders
 

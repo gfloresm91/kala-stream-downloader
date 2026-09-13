@@ -1,0 +1,160 @@
+# AGENTS.md
+
+Guía de orientación para cualquier IA (Claude, Codex, Cursor, etc.) que trabaje en este repo. Léela completa antes de tocar código. Para el detalle histórico de la feature VK/Piero (decisiones, riesgos, etapas), ver [docs/vk-multiplatform-recording-plan.md](docs/vk-multiplatform-recording-plan.md) — este archivo es la orientación general del proyecto, ese otro es el registro vivo de una feature específica.
+
+## Qué es esto
+
+Herramienta personal de un solo usuario (Gabriel) que corre 24/7 como servicio en su Mac: monitorea canales de **Twitch** y opcionalmente **VK Video Live**, graba los directos con `streamlink`, los repara/procesa con `ffmpeg`, opcionalmente los comprime con `HandBrakeCLI`, los archiva a OneDrive, y opcionalmente los sube automáticamente a un NAS propio ("Piero") con generación de portadas. Notifica todo por Telegram.
+
+No es una librería ni un producto para terceros — es infraestructura personal en producción. Trátalo como tal: los cambios corren contra grabaciones reales de directos reales, no hay entorno de staging.
+
+## Mapa del repo
+
+| Archivo | Rol |
+|---|---|
+| `kala-stream-download.py` | Todo el downloader: `TwitchRecorder`, `VkRecorder(TwitchRecorder)`, config, CLI, notificaciones, subida a Piero. Un solo archivo grande, ~2200 líneas. |
+| `cleanup-recorded.py` | Borra archivos viejos de `recorded/`/`processed/` (con soporte `--include-vk`). |
+| `upload-lives.sh` | Herramienta **manual** de rsync+portadas a Piero (predecesora de la subida automática integrada). Se mantiene para backfill/reprocesos puntuales. |
+| `test_vk_support.py` | Suite de tests (unittest, sin red real, todo mockeado). Único archivo de tests del repo. |
+| `telegram_templates/*.txt` | Textos de notificaciones, editables sin tocar código. Ver sección de templates más abajo. |
+| `docs/vk-multiplatform-recording-plan.md` | Bitácora viva de la feature VK+Piero: decisiones, riesgos, etapas, evidencia de tests. Actualízalo cuando cierres una etapa o tomes una decisión de diseño no obvia. |
+| `.env` / `.env_example` | Config real (con secretos, nunca se versiona) / plantilla pública. |
+| `Fast 1080p60.json` | Preset de HandBrake usado para compresión. |
+
+## Arquitectura en una imagen
+
+```
+main()
+├── thread principal: TwitchRecorder.run()   (obligatorio, siempre corre)
+│   loopcheck() → handle_live_stream() → _process_recording()
+│                                          ├── run_ffmpeg_fix()         (faststart SIEMPRE, con o sin compresión)
+│                                          ├── compress_processed_file(on_ready=...)  (condicional por TWITCH_COMPRESS_MIN_SIZE_GB)
+│                                          ├── archive_processed_file()  (OneDrive, opcional TWITCH_ARCHIVE_GROUP_BY_DATE)
+│                                          ├── upload_to_piero()         (opcional, PIERO_UPLOAD_ENABLED)
+│                                          └── start_post_stream_tasks() (chat/VOD, solo Twitch)
+└── thread daemon: VkRecorder.run()          (opcional, VK_ENABLED)
+    mismo loopcheck()/handle_live_stream(), heredado de TwitchRecorder
+```
+
+`VkRecorder` hereda casi todo de `TwitchRecorder` y sobreescribe: detección (`streamlink --json` en vez de Twitch API), comando de grabación, rutas (`recorded/vk/<canal>/`), nombres (prefijo `vk_`), y desactiva chat/VOD. Comparte compresión, archivado y subida a Piero con Twitch — si tocas esos métodos, siempre verifica el impacto en ambas plataformas.
+
+## Config y `.env` — reglas estrictas
+
+- **Nunca imprimas ni pegues el contenido de `.env` en la conversación.** Contiene tokens reales (Twitch, Telegram). Si necesitas verificar algo, lee el archivo con la herramienta de lectura para tu propio análisis, pero no lo repitas al usuario salvo que pregunte por una variable puntual no sensible.
+- **Nunca edites `.env` sin que el usuario lo pida explícitamente.** Sí puedes (y debes) decirle exactamente qué variables cambiar.
+- Todo feature nuevo se agrega **opt-in con default que preserva el comportamiento anterior** (`_ENABLED=false`, umbral en `0` = desactivado, etc.). No hay excepciones a esto — es el patrón usado en cada feature de este repo (VK, agrupado por fecha, umbral de compresión, subida a Piero).
+- `.env` se carga una sola vez al arrancar (`load_dotenv()` en `main()`). **Cualquier cambio en `.env` requiere reiniciar el proceso** para tomar efecto — ver sección de despliegue.
+
+## Cómo correr y probar
+
+```bash
+cd /Users/gabriel/Developer/kala-apps/kala-stream-downloader
+source .venv/bin/activate   # opcional, el venv ya existe
+python3 -m py_compile kala-stream-download.py cleanup-recorded.py test_vk_support.py
+python3 -m unittest -v test_vk_support.py
+```
+
+64 tests al momento de escribir esto, cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
+
+**Gotcha de test recurrente** (lo cometí dos veces en este proyecto): con `with TemporaryDirectory() as temp_dir:`, cualquier aserción que lea archivos (`.is_file()`, `.read_bytes()`, `.read_text()`) debe quedar **dentro** del bloque `with`. Fuera de él, el directorio ya se borró y la aserción falla con `FileNotFoundError` aunque la lógica de producción esté bien. Revisa la indentación con cuidado.
+
+Patrones ya establecidos en `test_vk_support.py` que conviene reutilizar:
+- `build_test_config(root_path, *extra_args)` — helper de módulo para construir un `Config` de test sin repetir boilerplate.
+- `_SyncThread` — reemplaza `threading.Thread` para correr el target sincrónicamente y de forma determinista cuando el código bajo test lanza threads en background (compresión, subida a Piero).
+- Mockear siempre `subprocess.run`/`subprocess.Popen`, nunca dejar que un test dispare `streamlink`/`ffmpeg`/`ssh`/`rsync` reales.
+
+## Despliegue: es un LaunchAgent, no un script suelto
+
+El downloader corre 24/7 vía macOS LaunchAgent:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.kala.stream-downloader
+```
+
+Ese es el único comando correcto para reiniciar — nunca matar el proceso a mano y relanzarlo manualmente. El plist (`~/Library/LaunchAgents/com.kala.stream-downloader.plist`) tiene `KeepAlive=true` y `RunAtLoad=true`, así que también se autorecupera ante un crash.
+
+**El plist versionado vive en [deploy/com.kala.stream-downloader.plist](deploy/com.kala.stream-downloader.plist)** — es la fuente de verdad. Si hay que recrear el LaunchAgent (reinstalar, otra Mac), instálalo desde ahí:
+
+```bash
+cp deploy/com.kala.stream-downloader.plist ~/Library/LaunchAgents/com.kala.stream-downloader.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kala.stream-downloader.plist
+```
+
+**Gotcha real encontrado el 13-sep-2026, ya corregido en este archivo — no lo pierdas si editas el plist:** `ssh piero` usa un `ProxyCommand cloudflared access ssh --hostname %h` (`~/.ssh/config`), y `cloudflared` vive en `/opt/homebrew/bin` (Homebrew). El `PATH` por defecto de un LaunchAgent es el mínimo del sistema (`/usr/bin:/bin:/usr/sbin:/sbin`), que **no incluye Homebrew**. Sin el bloque `EnvironmentVariables` con ese `PATH`, cualquier `ssh`/`rsync` que lance el downloader (o sea, toda la subida a Piero) falla con `exec: cloudflared: not found` y `exit status 255` — un error silencioso: el downloader sigue grabando y procesando normal, solo la subida a Piero falla, y sin revisar `logs/piero-upload.log` no se nota. Si el plist se recrea a mano sin copiar el bloque `EnvironmentVariables`, este bug vuelve exactamente igual.
+
+Una edición de plist **no** se aplica con `kickstart`, hace falta recargarlo completo:
+```bash
+launchctl bootout gui/$(id -u)/com.kala.stream-downloader
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kala.stream-downloader.plist
+```
+
+Logs:
+- `logs/kala-stream-downloader.log` — todo el downloader (detección, grabación, procesado).
+- `logs/piero-upload.log` — dedicado solo a la subida a Piero, separado a propósito para no mezclar.
+- `logs/piero-upload-manifest.json` — contador de partes por fecha+título+plataforma, no es un log legible.
+
+Antes de reiniciar en medio de una sesión, comprueba que no haya nada en vuelo:
+```bash
+ps aux | grep -iE "streamlink|handbrakecli" | grep -v grep
+```
+Si hay un `streamlink` grabando o un `HandBrakeCLI` comprimiendo, espera a que termine — reiniciar no mata esos procesos hijos directamente, pero es más prudente no reiniciar el padre mientras hay tareas en curso.
+
+**Riesgo confirmado (13-sep-2026):** si reinicias el servicio mientras `HandBrakeCLI` está comprimiendo, la compresión sigue viva (queda detached, `start_new_session=True`), pero el hilo que la esperaba para disparar la subida a Piero muere con el proceso viejo — nadie sube ese archivo automáticamente cuando termine. Si esto pasa, hay que subirlo a mano (ver "Subida manual a Piero" más abajo). Ver `docs/vk-multiplatform-recording-plan.md` para el estado de una eventual corrección de raíz.
+
+## Subida manual a Piero (cuando la automática no corrió)
+
+Si tienes un archivo que debería haberse subido a Piero pero no lo hizo (reinicio a mitad de compresión, o un directo grabado/descargado fuera del pipeline normal), usa el código real del proyecto en vez de reinventar la lógica de nombres/manifiesto:
+
+```python
+import importlib.util, sys
+from pathlib import Path
+
+REPO = Path("/Users/gabriel/Developer/kala-apps/kala-stream-downloader")
+spec = importlib.util.spec_from_file_location("kala_stream_download", REPO / "kala-stream-download.py")
+downloader = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = downloader
+spec.loader.exec_module(downloader)
+
+downloader.load_dotenv(REPO / ".env")
+cfg = downloader.build_config(downloader.build_parser().parse_args([]))
+
+recorder = downloader.TwitchRecorder(cfg)   # usa VkRecorder(cfg) si el contenido es de VK, no TwitchRecorder — el platform decide el sufijo _vk y la clave del manifiesto
+recorder.run_piero_upload(Path("/ruta/al/archivo.mp4"), "YYYYMMDD", "Título del stream")
+```
+
+**Cuidado real ya cometido**: usar `TwitchRecorder` para subir contenido de VK (o viceversa) no falla — sube igual, pero con la plataforma equivocada: sin sufijo `_vk`, y further, puede chocar con el contador de partes de la OTRA plataforma en el manifiesto si coinciden fecha+título (pasó el 13-sep-2026, terminó subiendo como `(2)` en vez de `_vk`). Verifica siempre qué clase corresponde antes de correrlo, y revisa `logs/piero-upload.log` después para confirmar el nombre final.
+
+Si compilar antes es necesario (archivo > `TWITCH_COMPRESS_MIN_SIZE_GB`), corre `HandBrakeCLI` a mano con el mismo preset (`Fast 1080p60.json`) antes del paso anterior, o encadénalo en el mismo script — el comprimido ya sale con faststart por el preset, no hace falta un paso extra para eso.
+
+Para saber si un cambio de `.env` ya fue tomado por el proceso corriendo: compara `stat -f "%m" .env` contra el `STARTED` del proceso en `ps aux`. Si `.env` es más reciente, hace falta reiniciar.
+
+## Sistemas externos
+
+- **Piero** (NAS propio): alias SSH `piero`, ya configurado sin password (`ssh piero` funciona en batch mode). Ruta base `/archive/drive`, estructura `AÑO/MM - MES/`. Generador de portadas en `/home/piero/tools/generate-vod-posters.py` (acepta ruta absoluta como argumento posicional). Público de solo lectura en `https://drive.kala-vods.com/` (todo el árbol de `/archive/drive`, sin autenticación) — verificado en vivo, no asumido.
+- **OneDrive**: la carpeta de archivado (`TWITCH_ARCHIVE_PROCESSED_PATH`) está sincronizada por el cliente nativo de OneDrive. El downloader solo copia el archivo local; la subida a la nube la hace OneDrive por su cuenta, fuera de nuestro control.
+- **Telegram**: notificaciones opcionales, granulares por tipo de evento (`TELEGRAM_NOTIFY_*`) y ahora también por plataforma (ver templates).
+
+## Templates de Telegram
+
+Cada evento tiene un `.txt` genérico (ej. `live.txt`) compartido por Twitch y VK. Si existe `vk_<evento>.txt`, se usa ese en vez del genérico **solo para VK** (mismo mecanismo funcionaría con `twitch_<evento>.txt` si algún día hace falta). No dupliques todos los templates a la fuerza — solo crea el override si el texto debe diferir. La lógica de fallback vive en `TelegramTemplateRenderer.load_template()`.
+
+## Convenciones de diseño ya establecidas (no las rompas sin razón)
+
+1. **Aislamiento VK/Twitch**: rutas separadas (`recorded/vk/<canal>/`), prefijo `vk_` en nombres. Nunca mezclar ni permitir que una colisión de nombre sobreescriba silenciosamente (usar los helpers `make_safe_unique_file`/`make_unique_file` ya existentes).
+2. **Nomenclatura interna vs. nomenclatura de publicación son cosas distintas**: el nombre en `processed/` lleva timestamp para garantizar unicidad; el nombre "limpio" (`piero_display_name()`, `fecha_título (N)[_vk].mp4`, **siempre numerado, incluida la parte 1**) se arma solo desde fecha+título, nunca desde el nombre del artefacto local. Con `TWITCH_CLEAN_ARTIFACT_NAMES=true` (default `false`), `_process_recording()` lo calcula **una sola vez** por directo y lo reusa en comprimido/OneDrive/Piero — nunca lo recalcules por separado en cada destino, se desincroniza el número de parte entre ellos.
+3. **Multi-parte**: el código no puede saber cuántas partes tendrá un directo cortado/reconectado. Solo automatiza `(N)` correlativo; el formato `(N-M)` con el total es ajuste manual del usuario.
+4. **Fallos de un paso no deben destruir el original**: compresión, archivado y subida a Piero solo *copian* — nunca mueven ni borran el `recorded_file`/`processed_file` salvo éxito explícito en modo `move`. Un fallo de portada en Piero no es un fallo de subida.
+5. **Todo feature nuevo, opt-in con default = comportamiento anterior.**
+6. **JSON compartido entre procesos (`piero-upload-manifest.json`, `piero-pending-uploads.json`) siempre con `locked_json_file()`** (usa `fcntl.flock`, no solo `threading.Lock`) — el servicio automático y un script manual pueden tocarlo a la vez, como pasó el 13-sep-2026.
+
+## Git
+
+- El usuario hace `git add`/`commit`/`push` manualmente casi siempre; cuando pide "el paso a paso", dáselo con `git add <archivos explícitos>` (nunca `-A`/`.`), y confirma que `.env` no quede staged antes de comitear.
+- El repo ya tiene remoto configurado (`origin` → GitHub, rama `main` con upstream). Un `git push` simple alcanza salvo que se indique lo contrario.
+- Antes de cualquier operación destructiva (`reset --hard`, `checkout .`, etc.) corre `git status` primero — regla general, no específica de este repo.
+
+## Si vas a tocar el pipeline de procesamiento
+
+Antes de cambiar `_process_recording`, `compress_processed_file`, `archive_processed_file` o `upload_to_piero`, ten presente que:
+- `compress_processed_file()` acepta un callback `on_ready(Path)` que recibe el artefacto final (comprimido si HandBrake corrió bien, el procesado sin comprimir si se omitió o si HandBrake falló). Es el punto de enganche para cualquier post-proceso nuevo que necesite "el archivo final, sea cual sea".
+- El faststart (`-movflags +faststart`) se aplica en `run_ffmpeg_fix()`, incondicionalmente — no dependas de que la compresión lo aplique, puede estar desactivada.

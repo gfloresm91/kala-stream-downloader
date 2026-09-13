@@ -93,6 +93,7 @@ TWITCH_ARCHIVE_PROCESSED_ENABLED=false
 TWITCH_ARCHIVE_PROCESSED_PATH=
 TWITCH_ARCHIVE_PROCESSED_MODE=copy
 TWITCH_ARCHIVE_GROUP_BY_DATE=false
+TWITCH_CLEAN_ARTIFACT_NAMES=false
 TWITCH_ARCHIVE_PUBLIC_URL=
 TWITCH_MAKE_STREAM_FOLDER=false
 TWITCH_SHORT_FOLDER=false
@@ -121,6 +122,7 @@ PIERO_REMOTE_BASE_PATH=/archive/drive
 PIERO_POSTER_SCRIPT_PATH=/home/piero/tools/generate-vod-posters.py
 PIERO_UPLOAD_LOG_PATH=logs/piero-upload.log
 PIERO_MANIFEST_PATH=logs/piero-upload-manifest.json
+PIERO_PENDING_QUEUE_PATH=logs/piero-pending-uploads.json
 PIERO_PUBLIC_BASE_URL=https://drive.kala-vods.com
 
 CLEANUP_STREAM_FILES_MIN_AGE_HOURS=24
@@ -300,6 +302,10 @@ Modo de traslado del archivo procesado:
 
 Si está en `true`, organiza el destino de archivado en subcarpetas `AÑO/MM - MES` según la fecha del directo (por ejemplo `2026/09 - SEPTIEMBRE/`), igual que el criterio que usa `upload-lives.sh` para el NAS de Piero. Si está en `false` (por defecto), el archivo cae directo en `TWITCH_ARCHIVE_PROCESSED_PATH` sin subcarpetas, que es el comportamiento anterior. Aplica tanto a grabaciones Twitch como VK; ambas comparten el mismo mes si coinciden en fecha.
 
+`TWITCH_CLEAN_ARTIFACT_NAMES`
+
+Si está en `true`, calcula **un solo nombre limpio** por directo (`fecha_título[_vk][ (N)].mp4`, siempre numerado, incluida la primera parte) y lo usa igual para el comprimido (en `TWITCH_COMPRESS_PROCESSED_PATH`), el archivado en OneDrive y la subida a Piero — así el archivo que agarras a mano para subir a Telegram ya sale con el nombre limpio, sin renombrar nada. El nombre se calcula una sola vez por directo (no uno distinto por destino), así que el número de parte nunca se desincroniza entre destinos. Por defecto `false`: cada destino conserva su nombre interno de siempre (con timestamp, sufijo `_compressed`, etc.), que es el comportamiento anterior.
+
 `TWITCH_ARCHIVE_PUBLIC_URL`
 
 URL pública opcional para usar en los templates de archivado, por ejemplo `{archive_public_url}` en `archive_copied.txt` o `archive_moved.txt`.
@@ -410,9 +416,13 @@ Log dedicado para esta subida (por defecto `logs/piero-upload.log`), separado de
 
 `PIERO_MANIFEST_PATH`
 
-Archivo JSON (por defecto `logs/piero-upload-manifest.json`) que numera partes correlativas por fecha+título+plataforma. La primera subida de un directo no lleva sufijo de parte (`20260902_Titulo.mp4` / `20260902_Titulo_vk.mp4`); si el mismo título se repite el mismo día (por ejemplo, un corte y reconexión), la siguiente subida agrega `(2)`, `(3)`, etc. antes del sufijo `_vk` si corresponde. El downloader no puede saber de antemano cuántas partes tendrá un directo, así que no genera el formato `(N-M)`; si lo quieres así, ajusta el nombre a mano una vez que sepas el total.
+Archivo JSON (por defecto `logs/piero-upload-manifest.json`) que numera partes correlativas por fecha+título+plataforma. Siempre se numera, incluida la primera parte (`20260902_Titulo (1).mp4` / `20260902_Titulo (1)_vk.mp4`); si el mismo título se repite el mismo día (por ejemplo, un corte y reconexión), la siguiente subida usa `(2)`, `(3)`, etc. antes del sufijo `_vk` si corresponde. El downloader no puede saber de antemano cuántas partes tendrá un directo, así que no genera el formato `(N-M)`; si lo quieres así, ajusta el nombre a mano una vez que sepas el total.
 
 Nota operativa: `upload-lives.sh` sigue existiendo como herramienta manual (útil para reprocesar fechas viejas o backfill). Si activas `PIERO_UPLOAD_ENABLED`, evita correr `upload-lives.sh` sobre los mismos directos para no subirlos dos veces.
+
+`PIERO_PENDING_QUEUE_PATH`
+
+Archivo JSON (por defecto `logs/piero-pending-uploads.json`) donde se anota cada subida a Piero apenas empieza a comprimirse el archivo, y se borra recién cuando la subida termina con éxito. Si el proceso se reinicia mientras la compresión sigue corriendo (HandBrake queda vivo, pero el hilo que iba a disparar la subida muere con el proceso viejo), al arrancar de nuevo el downloader revisa este archivo y retoma automáticamente cualquier subida que haya quedado pendiente — usa el comprimido si ya terminó, o el procesado sin comprimir como respaldo si no.
 
 `PIERO_PUBLIC_BASE_URL`
 
