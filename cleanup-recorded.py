@@ -142,11 +142,21 @@ def remove_empty_dirs(root_dir: Path, dry_run: bool) -> None:
                 path.rmdir()
 
 
+INVALID_FS_CHARS = '<>:"/\\|?*'
+
+
+def sanitize_channel_name(value: str) -> str:
+    value = value.replace("\n", " ").replace("\r", " ").strip()
+    cleaned = "".join(ch for ch in value if ch not in INVALID_FS_CHARS)
+    cleaned = " ".join(cleaned.split())
+    return cleaned.rstrip(" .")
+
+
 def vk_channel_name(configured_name: str, stream_url: str) -> str:
     if configured_name.strip():
         return configured_name.strip()
     path_parts = [part for part in urlparse(stream_url).path.split("/") if part]
-    return path_parts[-1] if path_parts else ""
+    return sanitize_channel_name(path_parts[-1]) if path_parts else ""
 
 
 def main() -> int:

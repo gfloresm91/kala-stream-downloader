@@ -461,10 +461,10 @@ python3 -m py_compile kala-stream-download.py cleanup-recorded.py test_vk_suppor
 
 ### Unitarias
 
-Todas las unitarias prioritarias de la Etapa 1 están cubiertas (ver lista de 25 casos arriba). Pendiente opcional:
+Todas las unitarias prioritarias de la Etapa 1 están cubiertas (ver lista de 25 casos arriba), incluidas las dos opcionales pendientes: ✅ (13 sep 2026)
 
-- recorte de rutas largas (`ensure_path_length`) con títulos VK extensos.
-- `cleanup-recorded.py`: el canal derivado de URL no pasa por `sanitize_name` (a diferencia de `channel_name_from_url` en el downloader); hoy solo lo protege el guard `Path(name).name != name`. Evaluar sanear también aquí.
+- recorte de rutas largas (`ensure_path_length`) con títulos VK extensos — cubierto por `test_vk_truncates_long_titles_and_stays_within_max_path_len`.
+- `cleanup-recorded.py`: el canal derivado de URL ahora pasa por `sanitize_channel_name` (mismo criterio que `sanitize_name` en el downloader) antes del guard `Path(name).name != name`; cubierto por `test_cleanup_sanitizes_channel_derived_from_stream_url`. El nombre de canal explícito (`--vk-channel-name`) se deja sin sanear a propósito: sanear ahí quitaría caracteres como `/` antes del guard anti path-traversal y lo neutralizaría (ver `test_cleanup_rejects_unsafe_vk_channel_name`).
 
 ### Integración local controlada  ✅ (11 sep 2026, vía `test_vk_support.py`)
 

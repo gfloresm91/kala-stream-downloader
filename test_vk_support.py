@@ -192,6 +192,31 @@ class VkSupportTests(unittest.TestCase):
         self.assertTrue(recorded_name.startswith("vk_"))
         self.assertTrue(processed_name.startswith("vk_"))
 
+    def test_vk_truncates_long_titles_and_stays_within_max_path_len(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            )
+            recorder = downloader.VkRecorder(cfg)
+            long_title = "Titulo extremadamente largo para el directo de VK " * 6
+            processed_dir, recorded_name, processed_name = recorder.build_targets(
+                live_info={"game_name": "Gaming"},
+                fallback_title=long_title,
+                fallback_game="Gaming",
+                present_date="20260809",
+                present_datetime="20260809_12h00m00s",
+            )
+            recorded_path = recorder.recorded_root / recorded_name
+            processed_path = processed_dir / processed_name
+
+        self.assertTrue(recorded_name.startswith("vk_"))
+        self.assertTrue(processed_name.startswith("vk_"))
+        self.assertLessEqual(len(str(recorded_path)), downloader.MAX_PATH_LEN)
+        self.assertLessEqual(len(str(processed_path)), downloader.MAX_PATH_LEN)
+
     # --- Etapa 1: cobertura adicional -----------------------------------------
 
     def test_vk_rejects_non_https_scheme_and_unknown_host(self) -> None:
@@ -807,6 +832,18 @@ class CleanupVkTests(unittest.TestCase):
     def test_cleanup_requires_a_vk_channel_source(self) -> None:
         rc, _ = self.run_cleanup(["--include-vk", "--dry-run"])
         self.assertEqual(rc, 1)
+
+    def test_cleanup_sanitizes_channel_derived_from_stream_url(self) -> None:
+        rc, calls = self.run_cleanup(
+            ["--include-vk", "--dry-run"],
+            env={"VK_STREAM_URL": "https://live.vkvideo.ru/red*breake?"},
+        )
+        targets = {path for path, _, _ in calls}
+        root = Path(self.root).resolve()
+
+        self.assertEqual(rc, 0)
+        self.assertIn(root / "recorded" / "vk" / "redbreake", targets)
+        self.assertIn(root / "processed" / "vk" / "redbreake", targets)
 
 
 class ConcurrentIntegrationTests(unittest.TestCase):
