@@ -940,6 +940,17 @@ class TwitchRecorder:
                 recorded_file_name=recorded_file.name,
             )
 
+        # El número de parte se reserva ACÁ, en el thread único y secuencial de
+        # detección — nunca dentro del procesamiento en background, que corre
+        # en threads separados por segmento y puede terminar en cualquier
+        # orden (un segmento chico puede "adelantar" a uno grande que empezó
+        # antes). Reservarlo acá garantiza que el orden de los números
+        # coincida con el orden real de grabación. Ver incidente del
+        # 13-sep-2026 en docs/vk-multiplatform-recording-plan.md.
+        clean_name = None
+        if self.cfg.piero_upload_enabled or self.cfg.clean_artifact_names:
+            clean_name = self.build_piero_display_name(present_date, stream_title)
+
         self.start_recording_processing(
             recorded_file=recorded_file,
             live_info=live_info,
@@ -949,6 +960,7 @@ class TwitchRecorder:
             present_datetime=present_datetime,
             stream_started_at=stream_started_at,
             stream_finished_at=stream_finished_at,
+            clean_name=clean_name,
         )
 
     def start_recording_processing(
@@ -961,6 +973,7 @@ class TwitchRecorder:
         present_datetime: str,
         stream_started_at: Optional[datetime],
         stream_finished_at: datetime,
+        clean_name: Optional[str] = None,
     ) -> None:
         worker = threading.Thread(
             target=self.process_recording,
@@ -973,6 +986,7 @@ class TwitchRecorder:
                 "present_datetime": present_datetime,
                 "stream_started_at": stream_started_at,
                 "stream_finished_at": stream_finished_at,
+                "clean_name": clean_name,
             },
             daemon=True,
             name=f"process-recording-{self.cfg.username}",
@@ -990,6 +1004,7 @@ class TwitchRecorder:
         present_datetime: str,
         stream_started_at: Optional[datetime],
         stream_finished_at: datetime,
+        clean_name: Optional[str] = None,
     ) -> None:
         try:
             self._process_recording(
@@ -1001,6 +1016,7 @@ class TwitchRecorder:
                 present_datetime=present_datetime,
                 stream_started_at=stream_started_at,
                 stream_finished_at=stream_finished_at,
+                clean_name=clean_name,
             )
         except Exception as exc:
             logging.exception("Error en procesamiento background: %s", exc)
@@ -1023,6 +1039,7 @@ class TwitchRecorder:
         present_datetime: str,
         stream_started_at: Optional[datetime],
         stream_finished_at: datetime,
+        clean_name: Optional[str] = None,
     ) -> None:
         processed_dir, recorded_name, processed_name = self.build_targets(
             live_info=live_info,
@@ -1064,13 +1081,10 @@ class TwitchRecorder:
                 processed_file=processed_file,
                 processed_file_name=processed_file.name,
             )
-        # Un solo nombre limpio por directo, calculado acá y reusado en los
-        # tres destinos (comprimido, OneDrive, Piero) — evita pedir un número
-        # de parte distinto en cada uno. Ver docs/vk-multiplatform-recording-plan.md.
-        clean_name = None
-        if self.cfg.clean_artifact_names:
-            clean_name = self.build_piero_display_name(present_date, stream_title)
-
+        # clean_name ya viene reservado desde handle_live_stream() (thread
+        # secuencial, sin competencia entre segmentos) — no se vuelve a pedir
+        # acá. Reusar el mismo valor en los tres destinos (comprimido,
+        # OneDrive, Piero) evita que cada uno pida un número distinto.
         piero_on_ready = None
         if self.cfg.piero_upload_enabled:
             pending_id = self.piero_pending_queue.add(
@@ -1094,8 +1108,13 @@ class TwitchRecorder:
                     display_name=_clean_name,
                 )
 
-        self.compress_processed_file(processed_file, on_ready=piero_on_ready, output_name=clean_name)
-        self.archive_processed_file(processed_file, present_date, output_name=clean_name)
+        # El nombre limpio solo reemplaza el nombre interno del comprimido y
+        # de OneDrive si TWITCH_CLEAN_ARTIFACT_NAMES está activo — si solo
+        # PIERO_UPLOAD_ENABLED lo reservó, Piero lo usa igual (arriba) pero
+        # estos dos destinos conservan su nombre interno de siempre.
+        output_name = clean_name if self.cfg.clean_artifact_names else None
+        self.compress_processed_file(processed_file, on_ready=piero_on_ready, output_name=output_name)
+        self.archive_processed_file(processed_file, present_date, output_name=output_name)
         self.start_post_stream_tasks(
             processed_dir,
             processed_name,

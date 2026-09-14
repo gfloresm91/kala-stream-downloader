@@ -1746,6 +1746,10 @@ class CleanArtifactNamesTests(unittest.TestCase):
             def wait(self):
                 return 0
 
+        # handle_live_stream() reserva el nombre limpio antes de lanzar el
+        # thread de background — se simula acá para no depender de él.
+        clean_name = recorder.build_piero_display_name("20260902", "Titulo")
+
         with patch.object(
             recorder, "run_ffmpeg_fix", side_effect=lambda i, o: o.write_bytes(b"fixed")
         ), patch.object(
@@ -1766,6 +1770,7 @@ class CleanArtifactNamesTests(unittest.TestCase):
                 present_datetime="20260902_12h00m00s",
                 stream_started_at=None,
                 stream_finished_at=downloader.datetime.now(downloader.timezone.utc),
+                clean_name=clean_name,
             )
 
         compressed = list(compress_dir.glob("*.mp4"))
@@ -1853,6 +1858,95 @@ class CleanArtifactNamesTests(unittest.TestCase):
         # Nombre interno de siempre, no el limpio de Piero:
         self.assertTrue(compressed[0].name.endswith("_compressed.mp4"))
         self.assertNotEqual(archived[0].name, "20260902_Titulo (1).mp4")
+
+    def test_part_number_reflects_recording_order_not_processing_completion_order(
+        self,
+    ) -> None:
+        """Reproduce el incidente real del 13-sep-2026: un segmento chico
+        grabado DESPUÉS de uno grande puede terminar de procesarse ANTES
+        (su ffmpeg es casi instantáneo). El número de parte debe reflejar
+        el orden de grabación (cuándo se llamó a build_piero_display_name,
+        que ahora ocurre en handle_live_stream, secuencial) — no el orden en
+        que cada _process_recording() en background llega a usarlo."""
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-manifest-path",
+                str(Path(temp_dir) / "manifest.json"),
+                "--piero-pending-queue-path",
+                str(Path(temp_dir) / "pending.json"),
+                "--piero-upload-log-path",
+                str(Path(temp_dir) / "piero.log"),
+                "--no-telegram-notify-post-tasks",
+                "--no-telegram-notify-errors",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.ensure_directories()
+
+            # 1) Se graba el segmento GRANDE primero -> handle_live_stream
+            #    reserva su nombre limpio de inmediato, antes de lanzar su
+            #    procesamiento en background.
+            clean_name_big = recorder.build_piero_display_name("20260913", "Titulo")
+
+            # 2) Recién después se graba el segmento CHICO (llega en vivo más
+            #    tarde) -> reserva su nombre DESPUÉS del grande.
+            clean_name_small = recorder.build_piero_display_name("20260913", "Titulo")
+
+            uploaded_names = []
+
+            def fake_upload(artifact_path, present_date, stream_title, **kwargs):
+                uploaded_names.append((artifact_path.name, kwargs.get("display_name")))
+
+            recorded_small = recorder.recorded_root / "small.mp4"
+            recorded_small.write_bytes(b"raw-small")
+            recorded_big = recorder.recorded_root / "big.mp4"
+            recorded_big.write_bytes(b"raw-big")
+
+            with patch.object(
+                recorder, "run_ffmpeg_fix", side_effect=lambda i, o: o.write_bytes(b"fixed")
+            ), patch.object(
+                recorder, "archive_processed_file"
+            ), patch.object(
+                recorder, "start_post_stream_tasks"
+            ), patch.object(
+                recorder, "upload_to_piero", side_effect=fake_upload
+            ), patch.object(
+                downloader.threading, "Thread", _SyncThread
+            ):
+                # 3) El procesamiento en background del CHICO termina PRIMERO
+                #    (exactamente lo que pasó anoche), aunque se grabó después.
+                recorder._process_recording(
+                    recorded_file=recorded_small,
+                    live_info={"game_name": "Juego"},
+                    stream_title="Titulo",
+                    game_name="Juego",
+                    present_date="20260913",
+                    present_datetime="20260913_23h00m00s",
+                    stream_started_at=None,
+                    stream_finished_at=downloader.datetime.now(downloader.timezone.utc),
+                    clean_name=clean_name_small,
+                )
+                # 4) El procesamiento del GRANDE termina DESPUÉS, aunque se
+                #    grabó primero.
+                recorder._process_recording(
+                    recorded_file=recorded_big,
+                    live_info={"game_name": "Juego"},
+                    stream_title="Titulo",
+                    game_name="Juego",
+                    present_date="20260913",
+                    present_datetime="20260913_21h00m00s",
+                    stream_started_at=None,
+                    stream_finished_at=downloader.datetime.now(downloader.timezone.utc),
+                    clean_name=clean_name_big,
+                )
+
+        self.assertEqual(clean_name_big, "20260913_Titulo (1).mp4")
+        self.assertEqual(clean_name_small, "20260913_Titulo (2).mp4")
+        # El orden en que terminaron de procesarse (chico, luego grande) no
+        # afecta qué nombre le tocó a cada uno:
+        self.assertEqual(uploaded_names[0][1], "20260913_Titulo (2).mp4")  # chico
+        self.assertEqual(uploaded_names[1][1], "20260913_Titulo (1).mp4")  # grande
 
 
 class CrossProcessLockingTests(unittest.TestCase):

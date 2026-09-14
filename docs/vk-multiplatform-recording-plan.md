@@ -622,6 +622,20 @@ Tests: 77 → 80 casos (`CleanArtifactNamesTests`: mismo nombre en los tres dest
 
 **Auditoría de faststart, septiembre completo (13-sep-2026)**: se corrió `audit_faststart.py` sobre `/archive/drive/2026/09 - SEPTIEMBRE` completo (herramientas en `/archive/faststart-tools/`, documentadas para el usuario ese mismo día). Resultado: **13/13 archivos reales en `FASTSTART_OK`**, incluidos los dos subidos esta noche — nada requirió conversión. Único hallazgo: un resto huérfano de una transferencia rsync interrumpida (`.rsync-partial/20260910_NARUTO AND COMPANY_1.mp4`, 10.8 MB, `SIN_MOOV` porque es un fragmento parcial, no un video completo) — inofensivo, no es un archivo real del catálogo, se deja anotado por si se quiere limpiar en algún momento.
 
+## Incidente real #2: orden de partes invertido (13-sep-2026, mismo directo)
+
+El directo de esa misma noche tuvo un corte de internet real (26 segundos) que generó 3 segmentos en vez de 1. Piloto real perfecto para el multi-parte — y encontró un bug de verdad:
+
+**Síntoma**: la parte subida como `(1)` era en realidad el segmento chico (grabado SEGUNDO); la parte `(2)` era el segmento largo (grabado PRIMERO). El orden quedó invertido en Piero, OneDrive y el comprimido local, en las tres fuentes por igual.
+
+**Causa raíz**: el número de parte se pedía dentro de `_process_recording()`, que corre en un **thread de background por segmento**. El segmento chico (26s) tiene un `ffmpeg -c copy` casi instantáneo; el segmento largo (1h46m) tarda más en terminar su propio remux — aunque su thread arrancó primero (la grabación terminó antes), el thread del chico lo alcanzó y pidió su número antes. Confirmado con los timestamps exactos del log: ambos "Reparando video con ffmpeg..." corren en paralelo, y el "Video procesado" del chico sale 3 segundos antes que el del grande. **No es un bug del `flock` ni del manifiesto** (esos ya estaban corregidos y funcionando bien) — es un problema de *dónde* se pedía el número, no de cómo se guardaba.
+
+**Corrección manual esa noche** (antes del fix de código, con las partes 1 y 2 ya subidas y la 3 aún comprimiendo, por pedido explícito del usuario de no tocar nada hasta que terminara): swap de nombres en las tres fuentes (Piero, OneDrive, `Upload/` local) + posters en Piero. Se verificó primero que no hubiera ya un registro en la base de datos de `resubidos.lolweapon.com` apuntando a las URLs viejas (no lo había — el streamer quedó partido en dos VODs de Twitch sin links de Piero cargados todavía). Bug propio en el camino: un primer intento de renombrar las portadas con expansión de parámetros de bash (`${f#*(2)}`) se comportó mal con los paréntesis del nombre real y dejó 7 archivos con nombres concatenados — se detectó al verificar y se corrigió con `mv` explícitos, sin trucos de shell.
+
+**Corrección de fondo (después de que la parte 3 terminó)**: el número de parte ahora se reserva en `handle_live_stream()` — el único thread secuencial de detección por plataforma, sin competencia posible entre segmentos — y se pasa ya resuelto (`clean_name`) a través de toda la cadena (`start_recording_processing` → `process_recording` → `_process_recording`) en vez de pedirse dentro del thread de background. Aplica tanto si `PIERO_UPLOAD_ENABLED` como si `TWITCH_CLEAN_ARTIFACT_NAMES` lo necesitan (el bug también afectaba a la subida a Piero sin el nombre limpio activado, porque `_upload_to_piero()` siempre pedía su propio nombre si no se le pasaba uno). Test de regresión agregado que reproduce exactamente el incidente (segmento chico grabado después pero procesado antes) y confirma que el número queda igual asignado por orden de grabación.
+
+Tests: 80 → 81 casos.
+
 ## Estrategia de commit sugerida
 
 Primero revisar que no haya cambios ajenos. Para el soporte VK:
