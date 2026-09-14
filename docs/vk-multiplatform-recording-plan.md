@@ -285,7 +285,7 @@ Se agregó `TWITCH_ARCHIVE_GROUP_BY_DATE` (default `false`, no rompe el comporta
 
 Tests agregados en `test_vk_support.py` (31 → 34 casos): agrupación activada, agrupación desactivada (comportamiento anterior intacto), y la función `dated_archive_subfolder()` para ENERO/SEPTIEMBRE/DICIEMBRE.
 
-Pendiente que decida el usuario: si quiere reemplazar su renombrado manual `_vk` por el prefijo `vk_` que ya genera el código (ahorraría el paso manual), o mantenerlo como está.
+**Resuelto (13-sep-2026):** con `TWITCH_CLEAN_ARTIFACT_NAMES=true` activo, el propio pipeline ya genera el nombre limpio con sufijo `_vk` en Piero/OneDrive/comprimido — el renombrado manual del usuario dejó de ser necesario para directos nuevos.
 
 ## Faststart garantizado y compresión condicionada por tamaño (11 sep 2026)
 
@@ -365,7 +365,7 @@ Cinco clases nuevas: `PieroNamingTests` (nomenclatura y manifiesto), `Compressio
 - [x] `ssh piero` real probado (no mockeado): conexión sin password (batch mode), usuario `piero`, `generate-vod-posters.py` existe.
 - [x] Confirmado el formato de argumento: `input` es posicional (archivo o directorio) y `DEFAULT_SOURCE_ROOT = /archive/drive`, igual al default de `PIERO_REMOTE_BASE_PATH`. La ruta completa que arma `_upload_to_piero()` es compatible tal cual, mismo patrón que `upload-lives.sh`.
 - [x] Confirmado con el usuario: **no** se agrega notificación de "compresión omitida por tamaño" (queda solo en el log principal).
-- Pendiente aún (no bloqueante, de infraestructura): verificar permisos de escritura del usuario del downloader sobre `PIERO_MANIFEST_PATH`/`PIERO_UPLOAD_LOG_PATH` bajo el LaunchAgent — se confirmará naturalmente en la primera subida real.
+- **Confirmado (13-sep-2026):** permisos de escritura bajo el LaunchAgent verificados con múltiples subidas reales exitosas (directo del 12-13 sep y el del 13 sep con 3 partes).
 
 ### Ajustes tras feedback del usuario (12 sep 2026)
 
@@ -472,7 +472,7 @@ Todas las unitarias prioritarias de la Etapa 1 están cubiertas (ver lista de 25
 - [x] `ConcurrentIntegrationTests`: Twitch y VK graban el **mismo título/fecha** en threads reales simultáneos (streamlink/ffmpeg sustituidos por escritura de bytes instantánea, sin red). Se probaron ambos órdenes de finalización (Twitch primero y VK primero) en `test_twitch_finishing_first_does_not_collide_with_vk` / `test_vk_finishing_first_does_not_collide_with_twitch`.
 - [x] Confirmado sin colisión: 1 grabado + 1 procesado por plataforma, rutas aisladas (`processed/twitch-name/` vs `processed/vk/redbreake/`), prefijo `vk_` presente solo en VK, y el contenido de cada archivo corresponde a su propia plataforma (se verificó el contenido de bytes, no solo el nombre).
 - [x] `ProcessingResilienceTests`: un fallo de `run_ffmpeg_fix` no borra ni corrompe la grabación original (`recorded_file` renombrado permanece intacto, no se genera procesado); una excepción no controlada en `_process_recording` queda contenida por `process_recording` y se reporta vía `notify_template("background_processing_error", ...)` sin propagarse ni tumbar el thread que la invocó.
-- [ ] **Pendiente, requiere el servicio real corriendo** (no es simulable en `unittest`): matar el proceso (`SIGTERM`/`SIGKILL`) mientras hay tareas background activas y verificar qué queda en disco/qué se recupera al reiniciar. Se traslada como precondición explícita a la Etapa 3/4, con el supervisor ya en el bucle.
+- [x] **Resuelto con evidencia real (13-sep-2026)**, no solo simulado: el servicio se reinició de verdad (`launchctl bootout`/`bootstrap`) varias veces con compresión/subida en curso — incluida al menos una vez por accidente durante el incidente del PATH. `PieroPendingUploadQueue` retomó las subidas pendientes automáticamente al volver a arrancar, sin intervención manual. Ver "Incidente real del 12-13 de septiembre" más abajo.
 - [x] Nombres con espacios y títulos iguales ya cubiertos (el título de prueba `"Misma Emision"` incluye espacio; ver también los tests de la Etapa 1 con tildes/paréntesis en `test_vk_names_isolate_from_twitch_and_resolve_collisions`).
 
 ### Piloto real
@@ -541,15 +541,15 @@ Criterio de salida: implementación recuperable desde Git y working tree limpio 
 
 Criterio de salida: **cumplido**. `test_vk_support.py` (25 casos) verde y `py_compile` limpio. Regresiones de aislamiento de rutas y configuración detectables localmente.
 
-### Etapa 2 — validación de integración  ✅ (11 sep 2026, con una salvedad explícita)
+### Etapa 2 — validación de integración  ✅ (11 sep 2026, salvedad cerrada el 13-sep)
 
 - [x] fijar y registrar versiones de Python, Streamlink, FFmpeg y HandBrakeCLI;
 - [x] ejecutar simulación Twitch/VK concurrente (threads reales, ambos órdenes de finalización);
 - [x] validar nombres, rutas y procesamiento (incluye contenido de bytes, no solo nombres);
-- [~] revisar comportamiento al apagar el proceso: cubierto a nivel de código (fallo de ffmpeg y excepción de background no destruyen la grabación original ni tumban el proceso); **matar el proceso real con tareas en vuelo queda pendiente para la Etapa 3/4**, no es simulable de forma representativa en `unittest`;
+- [x] revisar comportamiento al apagar el proceso: cubierto a nivel de código, y **confirmado con reinicios reales del servicio con tareas en curso** (13-sep-2026) — `PieroPendingUploadQueue` retomó las subidas solo, sin intervención manual;
 - [x] confirmar que `VK_ENABLED=false` preserva el flujo anterior (`MainWiringTests`).
 
-Criterio de salida: **cumplido con una salvedad documentada**. Flujo completo reproducible sin un directo real; falta la prueba de terminación abrupta del proceso, que solo tiene sentido contra el servicio real.
+Criterio de salida: **cumplido, sin salvedades pendientes**. Flujo completo validado tanto en simulación como en producción real.
 
 ### Etapa 3 — piloto real controlado  ✅ ocurrió el 12-13 sep 2026 (sin plan, en producción)
 
