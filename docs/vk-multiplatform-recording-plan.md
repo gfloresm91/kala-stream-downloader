@@ -636,6 +636,21 @@ El directo de esa misma noche tuvo un corte de internet real (26 segundos) que g
 
 Tests: 80 → 81 casos.
 
+## Incidente real #3: corte de streamlink/CDN justo al cruzar medianoche (15-16 sep 2026)
+
+VK (`redbreake`) grabó normalmente desde las 22:41:56 hasta que el CDN de VK (`vsd211.okcdn.ru`) empezó a devolver 404 al pedir varios segmentos HLS (URLs firmadas vencidas/inválidas del lado de VK). Streamlink agotó sus reintentos internos y salió con código 1 (`Read timeout, exiting`) a las 00:10:46 — ya cruzada la medianoche. El streamer en realidad seguía en vivo (fue solo un hipo del CDN); el monitor lo detectó de nuevo casi al instante (00:10:56) y arrancó una segunda grabación, que terminó de forma limpia (código 0) cuando el streamer sí cortó, a la 01:14.
+
+**Síntoma visible**: ambas partes quedaron numeradas `(1)` en vez de `(1)` y `(2)`, porque el contador de partes usa como clave `fecha|título|plataforma` y la fecha cambió entre una parte y la otra al cruzar medianoche — cada fecha arrancó su propio contador desde cero.
+
+**Recuperación manual esa noche**: se borraron ambos archivos erróneos en las 4 ubicaciones (recorded/vk, processed/vk, OneDrive, Piero) y sus entradas del manifiesto. El usuario descargó el directo completo a mano desde VK (duración ~2h32m, coincide con la suma de las dos partes) y se le aplicó el flujo manual ya establecido en el incidente del 12-13 sep (sin recomprimir porque quedó bajo el umbral): subida a Piero + generación de portada + copia a OneDrive + registro manual en el manifiesto, dejando la compresión activa de Twitch intacta en paralelo.
+
+**Corrección de fondo (16-sep-2026), dos cambios en `handle_live_stream()`**:
+
+1. **Continuidad de partes cruzando medianoche.** Cada recorder ahora recuerda `_last_recorded_session` (título, fecha usada para numerar, momento en que terminó esa parte). Si el mismo título vuelve a aparecer en vivo dentro de una ventana de continuación (`--piero-part-continuation-minutes`, default 10 min — la reconexión real tardó ~10 segundos), se reutiliza la fecha de la parte anterior para numerar en vez de la fecha real de esta parte, así la secuencia sigue `(1)`, `(2)`... en vez de reiniciar. Solo afecta el nombre "limpio" hacia Piero/OneDrive/comprimido — el nombre interno de la grabación/procesado sigue fechado con la fecha real en la que ocurrió cada segmento.
+2. **VK toma el título de Twitch cuando Twitch está en vivo.** VK suele reportar un título genérico ("test"). Cada `TwitchRecorder` expone `currently_recording_title` (seteado mientras su streamlink está corriendo, `None` el resto del tiempo). `main()` ahora crea primero el recorder de Twitch y lo asigna a `vk_recorder.twitch_recorder` antes de arrancar el hilo de VK. Si VK detecta un directo mientras Twitch está grabando, usa el título de Twitch (+ sufijo `_vk`) para sus salidas limpias; si Twitch no está en vivo, VK conserva su propio título de siempre. Igual que el punto 1, no toca el nombre interno de la grabación/procesado de VK.
+
+Tests: 83 → 87 casos.
+
 ## Estrategia de commit sugerida
 
 Primero revisar que no haya cambios ajenos. Para el soporte VK:

@@ -405,6 +405,7 @@ class Config:
     piero_upload_log_path: Path
     piero_manifest_path: Path
     piero_pending_queue_path: Path
+    piero_part_continuation_minutes: float
     piero_public_base_url: str
     archive_public_url: str
     make_stream_folder: bool
@@ -508,6 +509,8 @@ class TwitchRecorder:
         self.processed_root = self.cfg.root_path / "processed" / self.cfg.username
         self.piero_manifest = PieroUploadManifest(cfg.piero_manifest_path)
         self.piero_pending_queue = PieroPendingUploadQueue(cfg.piero_pending_queue_path)
+        self._last_recorded_session: Optional[dict] = None
+        self.currently_recording_title: Optional[str] = None
 
     def run(self) -> None:
         self.validate_config()
@@ -873,12 +876,24 @@ class TwitchRecorder:
             time.sleep(self.cfg.refresh)
 
     def handle_live_stream(self, live_info: dict) -> None:
-        present_date = self.now_local().strftime("%Y%m%d")
-        present_datetime = self.now_local().strftime("%Y%m%d_%Hh%Mm%Ss")
+        detected_at = self.now_local()
+        present_date = detected_at.strftime("%Y%m%d")
+        present_datetime = detected_at.strftime("%Y%m%d_%Hh%Mm%Ss")
         stream_started_at = parse_twitch_datetime(live_info.get("started_at"))
 
         stream_title = sanitize_name(live_info.get("title", "Untitled"))
         game_name = sanitize_name(live_info.get("game_name", "UnknownGame"))
+
+        # VK suele reportar un título genérico (p. ej. "test"); si hay un
+        # directo de Twitch en curso en este mismo momento, se usa su título
+        # para nombrar las salidas de VK (comprimido/OneDrive/Piero) en vez
+        # del propio de VK. El nombre interno de la grabación/procesado de
+        # VK no cambia — solo el nombre "limpio" hacia afuera.
+        piero_stream_title = stream_title
+        if self.platform == "vk":
+            twitch_recorder = getattr(self, "twitch_recorder", None)
+            if twitch_recorder is not None and twitch_recorder.currently_recording_title:
+                piero_stream_title = twitch_recorder.currently_recording_title
 
         if self.cfg.telegram_notify_live:
             self.notify_template(
@@ -904,7 +919,11 @@ class TwitchRecorder:
                 recorded_file_name=recorded_file.name,
             )
 
-        streamlink_returncode = self.run_streamlink_live(recorded_file)
+        self.currently_recording_title = stream_title
+        try:
+            streamlink_returncode = self.run_streamlink_live(recorded_file)
+        finally:
+            self.currently_recording_title = None
         stream_finished_at = datetime.now(timezone.utc)
 
         if not recorded_file.exists():
@@ -947,9 +966,32 @@ class TwitchRecorder:
         # antes). Reservarlo acá garantiza que el orden de los números
         # coincida con el orden real de grabación. Ver incidente del
         # 13-sep-2026 en docs/vk-multiplatform-recording-plan.md.
+        #
+        # Si un corte de streamlink/CDN nos hace "perder" el directo por unos
+        # segundos y el mismo título vuelve a aparecer en vivo poco después
+        # (ver incidente del 15-sep-2026, corte justo al cruzar medianoche),
+        # esto NO es un directo nuevo: se numera como parte correlativa del
+        # anterior, reutilizando su fecha de referencia en vez de reiniciar
+        # el contador con la fecha actual.
+        numbering_date = present_date
+        previous_session = self._last_recorded_session
+        if (
+            previous_session is not None
+            and previous_session["title"] == piero_stream_title
+            and (detected_at - previous_session["ended_at"]).total_seconds()
+            <= self.cfg.piero_part_continuation_minutes * 60
+        ):
+            numbering_date = previous_session["date_prefix"]
+
         clean_name = None
         if self.cfg.piero_upload_enabled or self.cfg.clean_artifact_names:
-            clean_name = self.build_piero_display_name(present_date, stream_title)
+            clean_name = self.build_piero_display_name(numbering_date, piero_stream_title)
+
+        self._last_recorded_session = {
+            "title": piero_stream_title,
+            "date_prefix": numbering_date,
+            "ended_at": stream_finished_at,
+        }
 
         self.start_recording_processing(
             recorded_file=recorded_file,
@@ -1829,6 +1871,9 @@ class VkRecorder(TwitchRecorder):
         self.stream_url = cfg.vk_stream_url
         self.recorded_root = self.cfg.root_path / "recorded" / "vk" / self.cfg.username
         self.processed_root = self.cfg.root_path / "processed" / "vk" / self.cfg.username
+        # Se asigna desde main() una vez que existe la instancia de Twitch,
+        # para poder tomar su título en curso al nombrar las salidas de VK.
+        self.twitch_recorder: Optional["TwitchRecorder"] = None
 
     def run(self) -> None:
         self.validate_config()
@@ -2204,6 +2249,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Registro de subidas a Piero en curso, para recuperarlas si el proceso se reinicia antes de que terminen.",
     )
     parser.add_argument(
+        "--piero-part-continuation-minutes",
+        type=float,
+        default=env_float("PIERO_PART_CONTINUATION_MINUTES", 10.0),
+        help=(
+            "Si el mismo titulo vuelve a detectarse en vivo dentro de esta ventana "
+            "(p. ej. tras un corte de streamlink/CDN), se numera como parte "
+            "correlativa del directo anterior en vez de reiniciar el contador."
+        ),
+    )
+    parser.add_argument(
         "--piero-public-base-url",
         default=os.getenv("PIERO_PUBLIC_BASE_URL", "https://drive.kala-vods.com"),
         help="Base pública para armar el link directo al archivo subido a Piero.",
@@ -2412,6 +2467,7 @@ def build_config(args: argparse.Namespace) -> Config:
         piero_upload_log_path=resolve_project_path(args.piero_upload_log_path),
         piero_manifest_path=resolve_project_path(args.piero_manifest_path),
         piero_pending_queue_path=resolve_project_path(args.piero_pending_queue_path),
+        piero_part_continuation_minutes=args.piero_part_continuation_minutes,
         piero_public_base_url=args.piero_public_base_url.rstrip("/"),
         archive_public_url=args.archive_public_url,
         make_stream_folder=args.make_stream_folder,
@@ -2540,8 +2596,13 @@ def main() -> int:
 
     try:
         cfg = build_config(args)
+        recorder = TwitchRecorder(cfg)
+
         if cfg.vk_enabled:
             vk_recorder = VkRecorder(cfg)
+            # Se asigna antes de arrancar el hilo de VK para que, desde la
+            # primera detección, pueda tomar el título de Twitch en curso.
+            vk_recorder.twitch_recorder = recorder
             vk_recorder.validate_config()
             vk_worker = threading.Thread(
                 target=run_vk_monitor,
@@ -2550,8 +2611,6 @@ def main() -> int:
                 name=f"vk-monitor-{cfg.vk_channel_name}",
             )
             vk_worker.start()
-
-        recorder = TwitchRecorder(cfg)
 
         recorders_by_platform = {"twitch": recorder}
         if cfg.vk_enabled:

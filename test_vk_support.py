@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 MODULE_PATH = Path(__file__).with_name("kala-stream-download.py")
@@ -1104,7 +1104,11 @@ class MainWiringTests(unittest.TestCase):
         self.assertTrue(vk_thread.daemon)
         self.assertEqual(vk_thread.name, "vk-monitor-redbreake")
         self.assertIs(vk_thread.target, downloader.run_vk_monitor)
-        self.assertIsInstance(vk_thread.args[0], downloader.VkRecorder)
+        vk_recorder = vk_thread.args[0]
+        self.assertIsInstance(vk_recorder, downloader.VkRecorder)
+        # El wiring hacia Twitch debe existir ANTES de arrancar el hilo de
+        # VK, para poder tomar su título desde la primera detección:
+        self.assertIsInstance(vk_recorder.twitch_recorder, downloader.TwitchRecorder)
         self.assertTrue(recorded.get("twitch_ran"))
 
 
@@ -1984,6 +1988,186 @@ class CleanArtifactNamesTests(unittest.TestCase):
         # afecta qué nombre le tocó a cada uno:
         self.assertEqual(uploaded_names[0][1], "20260913_Titulo (2).mp4")  # chico
         self.assertEqual(uploaded_names[1][1], "20260913_Titulo (1).mp4")  # grande
+
+
+class PartContinuationAndTitleBorrowingTests(unittest.TestCase):
+    """16-sep-2026: dos ajustes tras el incidente del corte de streamlink/CDN
+    justo al cruzar medianoche (ver docs/vk-multiplatform-recording-plan.md).
+
+    1) Si el mismo título vuelve a aparecer en vivo dentro de la ventana de
+       continuación, se numera como parte correlativa del anterior en vez de
+       reiniciar el contador por haber cambiado la fecha de calendario.
+    2) VK suele reportar un título genérico ("test"); si Twitch está
+       grabando en ese mismo momento, sus salidas "limpias" (comprimido /
+       OneDrive / Piero) toman el título de Twitch en vez del propio de VK.
+    """
+
+    def make_recorder(self, temp_dir: str, *extra_args: str):
+        cfg = build_test_config(
+            temp_dir,
+            "--vk-enabled",
+            "--vk-stream-url",
+            "https://live.vkvideo.ru/redbreake",
+            "--piero-upload-enabled",
+            "--piero-manifest-path",
+            str(Path(temp_dir) / "manifest.json"),
+            "--piero-pending-queue-path",
+            str(Path(temp_dir) / "pending.json"),
+            "--piero-upload-log-path",
+            str(Path(temp_dir) / "piero.log"),
+            "--no-telegram-notify-startup",
+            "--no-telegram-notify-live",
+            "--no-telegram-notify-recording-started",
+            "--no-telegram-notify-recording-done",
+            *extra_args,
+        )
+        recorder = downloader.VkRecorder(cfg)
+        recorder.ensure_directories()
+        return recorder
+
+    def test_cross_midnight_reconnect_continues_the_part_sequence(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            recorder = self.make_recorder(temp_dir)
+            tz = downloader.ZoneInfo(recorder.cfg.timezone_name)
+
+            # Corte real -> reconexión ~4 minutos después, cruzando medianoche.
+            detected_at_values = [
+                downloader.datetime(2026, 9, 15, 23, 58, 0, tzinfo=tz),
+                downloader.datetime(2026, 9, 16, 0, 2, 0, tzinfo=tz),
+            ]
+            # La grabación es instantánea en este fake, así que "termina" en
+            # el mismo instante (convertido a UTC) en que se detectó en vivo.
+            finished_at_values = [dt.astimezone(downloader.timezone.utc) for dt in detected_at_values]
+            fake_datetime = MagicMock(wraps=downloader.datetime)
+            fake_datetime.now.side_effect = finished_at_values
+
+            def fake_streamlink(output_file):
+                output_file.write_bytes(b"data")
+                return 0
+
+            captured: list[dict] = []
+
+            def fake_start_processing(**kwargs):
+                captured.append(kwargs)
+
+            with patch.object(
+                recorder, "run_streamlink_live", side_effect=fake_streamlink
+            ), patch.object(
+                recorder, "start_recording_processing", side_effect=fake_start_processing
+            ), patch.object(
+                recorder, "now_local", side_effect=detected_at_values
+            ), patch.object(downloader, "datetime", fake_datetime):
+                recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+                recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+
+        self.assertEqual(
+            [entry["clean_name"] for entry in captured],
+            [
+                "20260915_redbreake test (1)_vk.mp4",
+                "20260915_redbreake test (2)_vk.mp4",
+            ],
+        )
+
+    def test_same_title_after_the_continuation_window_starts_a_new_sequence(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            recorder = self.make_recorder(temp_dir, "--piero-part-continuation-minutes", "10")
+            tz = downloader.ZoneInfo(recorder.cfg.timezone_name)
+
+            # Más de una hora entre partes -> fuera de la ventana de continuación.
+            detected_at_values = [
+                downloader.datetime(2026, 9, 15, 23, 58, 0, tzinfo=tz),
+                downloader.datetime(2026, 9, 16, 1, 0, 0, tzinfo=tz),
+            ]
+            finished_at_values = [dt.astimezone(downloader.timezone.utc) for dt in detected_at_values]
+            fake_datetime = MagicMock(wraps=downloader.datetime)
+            fake_datetime.now.side_effect = finished_at_values
+
+            def fake_streamlink(output_file):
+                output_file.write_bytes(b"data")
+                return 0
+
+            captured: list[dict] = []
+
+            def fake_start_processing(**kwargs):
+                captured.append(kwargs)
+
+            with patch.object(
+                recorder, "run_streamlink_live", side_effect=fake_streamlink
+            ), patch.object(
+                recorder, "start_recording_processing", side_effect=fake_start_processing
+            ), patch.object(
+                recorder, "now_local", side_effect=detected_at_values
+            ), patch.object(downloader, "datetime", fake_datetime):
+                recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+                recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+
+        self.assertEqual(
+            [entry["clean_name"] for entry in captured],
+            [
+                "20260915_redbreake test (1)_vk.mp4",
+                "20260916_redbreake test (1)_vk.mp4",
+            ],
+        )
+
+    def test_vk_borrows_twitch_title_when_twitch_is_currently_live(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            recorder = self.make_recorder(temp_dir)
+            twitch = downloader.TwitchRecorder(recorder.cfg)
+            recorder.twitch_recorder = twitch
+            twitch.currently_recording_title = "THE MUSHOKU EXPERIENCE"
+
+            def fake_streamlink(output_file):
+                output_file.write_bytes(b"data")
+                return 0
+
+            captured: dict = {}
+
+            def fake_start_processing(**kwargs):
+                captured.update(kwargs)
+
+            with patch.object(
+                recorder, "run_streamlink_live", side_effect=fake_streamlink
+            ), patch.object(
+                recorder, "start_recording_processing", side_effect=fake_start_processing
+            ):
+                recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+
+        expected_clean_name = downloader.piero_display_name(
+            captured["present_date"], "THE MUSHOKU EXPERIENCE", "vk", 1
+        )
+        self.assertEqual(captured["clean_name"], expected_clean_name)
+        # El nombre interno de la grabación/procesado de VK conserva su
+        # propio título ("redbreake test"), no el prestado de Twitch:
+        self.assertEqual(captured["stream_title"], "redbreake test")
+
+    def test_vk_keeps_its_own_title_when_twitch_is_not_live(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            recorder = self.make_recorder(temp_dir)
+            twitch = downloader.TwitchRecorder(recorder.cfg)
+            recorder.twitch_recorder = twitch
+            # Twitch no está grabando en este momento:
+            twitch.currently_recording_title = None
+
+            def fake_streamlink(output_file):
+                output_file.write_bytes(b"data")
+                return 0
+
+            captured: dict = {}
+
+            def fake_start_processing(**kwargs):
+                captured.update(kwargs)
+
+            with patch.object(
+                recorder, "run_streamlink_live", side_effect=fake_streamlink
+            ), patch.object(
+                recorder, "start_recording_processing", side_effect=fake_start_processing
+            ):
+                recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+
+        expected_clean_name = downloader.piero_display_name(
+            captured["present_date"], "redbreake test", "vk", 1
+        )
+        self.assertEqual(captured["clean_name"], expected_clean_name)
 
 
 class CrossProcessLockingTests(unittest.TestCase):
