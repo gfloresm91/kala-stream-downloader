@@ -51,6 +51,7 @@ Si necesitas escribir llaves literales en un mensaje, escápalas duplicándolas:
 | `piero_upload_done.txt` | Cuando la subida a Piero (rsync) termina correctamente. | `{platform}`, `{piero_file_name}`, `{piero_remote_dir}`, `{piero_public_url}` |
 | `piero_upload_error.txt` | Cuando falla la subida a Piero (no cuando solo falla la portada). | `{platform}`, `{artifact_name}`, `{details}` |
 | `piero_connectivity_error.txt` | Al iniciar, si `PIERO_UPLOAD_ENABLED=true` y el `ssh` de prueba a Piero falla. | `{details}` |
+| `multipart_detected.txt` | Solo VK: cuando un directo quedó grabado en más de una parte (probable corte de streamlink/CDN) y no llegó una parte más dentro de la ventana de continuación. Requiere `PIERO_UPLOAD_ENABLED=true`. | `{channel}`, `{stream_title}`, `{parts_count}`, `{cleanup_command}`, `{fetch_command}` |
 
 ## Placeholders usados actualmente
 
@@ -84,6 +85,7 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `piero_upload_done.txt` | `{platform}`, `{piero_file_name}`, `{piero_public_url}` |
 | `piero_upload_error.txt` | `{platform}`, `{artifact_name}`, `{details}` |
 | `piero_connectivity_error.txt` | `{details}` |
+| `multipart_detected.txt` | `{stream_title}`, `{parts_count}`, `{cleanup_command}`, `{fetch_command}` |
 
 ## Significado de placeholders
 
@@ -94,17 +96,20 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `{archive_target_name}` | Nombre del archivo copiado o movido al destino de archivo, sin ruta. |
 | `{artifact_name}` | Nombre del artefacto (comprimido o procesado) que se intentó subir a Piero, sin ruta. |
 | `{channel}` | Canal de Twitch o VK asociado al evento. |
+| `{cleanup_command}` | Comando `vk-vod-manual.py cleanup ...` ya armado con los nombres de todas las partes detectadas. |
 | `{chat_dir}` | Ruta completa de la carpeta donde se guardó el chat. |
 | `{chat_dir_name}` | Nombre de la carpeta donde se guardó el chat, sin ruta. |
 | `{compressed_target}` | Ruta completa del archivo comprimido generado por HandBrake. |
 | `{compressed_target_name}` | Nombre del archivo comprimido, sin ruta. |
 | `{details}` | Detalle textual del error o condición reportada. |
+| `{fetch_command}` | Comando `vk-vod-manual.py fetch ...` ya armado con el nombre final deseado; falta pegar la URL del VOD. |
 | `{game_name}` | Categoría o juego informado por Twitch para el stream. |
 | `{log_file}` | Ruta completa del log generado por HandBrake. |
 | `{log_file_name}` | Nombre del archivo de log, sin ruta. |
 | `{piero_file_name}` | Nombre final con el que el archivo quedó subido a Piero. |
 | `{piero_public_url}` | Link directo y público al archivo subido (`PIERO_PUBLIC_BASE_URL/AÑO/MM - MES/Archivo.mp4`, codificado para URL). |
 | `{piero_remote_dir}` | Carpeta remota en Piero donde quedó el archivo (`{PIERO_REMOTE_BASE_PATH}/AÑO/MM - MES`). Disponible aunque el template por defecto ya no la muestre. |
+| `{parts_count}` | Cantidad de partes en las que quedó dividida la grabación de un directo. |
 | `{platform}` | Plataforma que originó el evento: `twitch` o `vk`. |
 | `{processed_file}` | Ruta completa del video procesado por `ffmpeg`. |
 | `{processed_file_name}` | Nombre del video procesado, sin ruta. |

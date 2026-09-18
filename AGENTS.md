@@ -15,7 +15,9 @@ No es una librería ni un producto para terceros — es infraestructura personal
 | `kala-stream-download.py` | Todo el downloader: `TwitchRecorder`, `VkRecorder(TwitchRecorder)`, config, CLI, notificaciones, subida a Piero. Un solo archivo grande, ~2200 líneas. |
 | `cleanup-recorded.py` | Borra archivos viejos de `recorded/`/`processed/` (con soporte `--include-vk`). |
 | `upload-lives.sh` | Herramienta **manual** de rsync+portadas a Piero (predecesora de la subida automática integrada). Se mantiene para backfill/reprocesos puntuales. |
-| `test_vk_support.py` | Suite de tests (unittest, sin red real, todo mockeado). Único archivo de tests del repo. |
+| `vk-vod-manual.py` | Herramienta **manual** para recuperar un directo de VK grabado en varias partes (corte de streamlink/CDN): `cleanup` borra los artefactos de las partes malas (Upload, OneDrive, Piero, portadas, manifiesto) y `fetch <url-del-vod> <nombre>` descarga el VOD completo desde VK y repite el mismo pipeline (faststart, compresión condicional, OneDrive, Piero, portada). Ver incidente del 17-sep-2026 en el doc de VK. |
+| `test_vk_support.py` | Suite de tests del downloader principal (unittest, sin red real, todo mockeado). |
+| `test_vk_vod_manual.py` | Suite de tests de `vk-vod-manual.py` (mismo criterio: sin red/SSH real). |
 | `telegram_templates/*.txt` | Textos de notificaciones, editables sin tocar código. Ver sección de templates más abajo. |
 | `docs/vk-multiplatform-recording-plan.md` | Bitácora viva de la feature VK+Piero: decisiones, riesgos, etapas, evidencia de tests. Actualízalo cuando cierres una etapa o tomes una decisión de diseño no obvia. |
 | `.env` / `.env_example` | Config real (con secretos, nunca se versiona) / plantilla pública. |
@@ -50,11 +52,11 @@ main()
 ```bash
 cd /Users/gabriel/Developer/kala-apps/kala-stream-downloader
 source .venv/bin/activate   # opcional, el venv ya existe
-python3 -m py_compile kala-stream-download.py cleanup-recorded.py test_vk_support.py
-python3 -m unittest -v test_vk_support.py
+python3 -m py_compile kala-stream-download.py cleanup-recorded.py vk-vod-manual.py test_vk_support.py test_vk_vod_manual.py
+python3 -m unittest -v test_vk_support.py test_vk_vod_manual.py
 ```
 
-64 tests al momento de escribir esto, cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
+115 tests al momento de escribir esto (93 del downloader + 22 de `vk-vod-manual.py`), cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
 
 **Gotcha de test recurrente** (lo cometí dos veces en este proyecto): con `with TemporaryDirectory() as temp_dir:`, cualquier aserción que lea archivos (`.is_file()`, `.read_bytes()`, `.read_text()`) debe quedar **dentro** del bloque `with`. Fuera de él, el directorio ya se borró y la aserción falla con `FileNotFoundError` aunque la lógica de producción esté bien. Revisa la indentación con cuidado.
 

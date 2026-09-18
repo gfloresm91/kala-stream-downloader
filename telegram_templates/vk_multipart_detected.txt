@@ -1,0 +1,7 @@
+⚠️ VK grabó {parts_count} partes esta noche para "{stream_title}" (probable corte de streamlink/CDN, no un corte real del directo).
+
+Si tienes el VOD completo de VK, ejecuta:
+
+{cleanup_command}
+
+{fetch_command}

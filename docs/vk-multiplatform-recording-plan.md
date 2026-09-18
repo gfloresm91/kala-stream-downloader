@@ -651,6 +651,37 @@ VK (`redbreake`) grabó normalmente desde las 22:41:56 hasta que el CDN de VK (`
 
 Tests: 83 → 87 casos.
 
+## Incidente real #4 y herramienta de recuperación manual (17-sep-2026)
+
+El mismo corte de CDN de VK (`vsd*.okcdn.ru`, 404 y timeouts en segmentos HLS) volvió a ocurrir la misma noche que se probaron los fixes del incidente #3 — esta vez **5 partes** en ~3 horas, en vez de 2. Sirvió como prueba de fuego en producción real:
+
+- **Numeración**: las 5 partes quedaron `(1)` a `(5)` en secuencia correcta, sin resets.
+- **Título heredado de Twitch**: las 5 salieron como `HAN ESCUCHADO HABLAR DEL ANIME (N)_vk.mp4` en vez del "redbreake test" genérico de VK.
+- **Cero errores** en subida a Piero ni generación de portadas en las 5 partes.
+
+Ambos fixes del incidente #3 funcionaron exactamente como se diseñaron, en producción real, bajo el peor caso visto hasta ahora.
+
+**Hallazgo clave investigado esa noche**: VK Video Live sí expone los VOD de un canal para descarga directa. El plugin `vkvideolive` de streamlink (el mismo que ya usa este repo) soporta URLs `https://live.vkvideo.ru/<canal>/record/<id>` y las resuelve como stream HTTP progresivo (no HLS) — mucho más confiable que el directo en vivo. Probado con una URL real: descarga limpia, sin errores de CDN, y el archivo llega con el moov atom ya al inicio (faststart-friendly) aunque solo se haya bajado una porción parcial. La duración total del VOD coincidió casi exacto con la suma de las 5 partes + los huecos de reconexión — confirma que VK graba el directo completo de forma continua de su lado, independientemente de que nuestra captura se haya cortado 5 veces.
+
+No se encontró (tras investigar la API pública `api.live.vkvideo.ru/v1` y el bundle JS del frontend) un endpoint para *listar* los VOD de un canal sin sesión autenticada — por eso la recuperación completa no se pudo automatizar de punta a punta: encontrar el VOD correcto sigue requiriendo que el usuario copie el link a mano desde el navegador. Automatizarlo del todo requeriría credenciales de VK, fuera del alcance que se decidió asumir.
+
+**Decisión de diseño**: en vez de intentar recuperar/parchar las partes existentes, el flujo es *reemplazo completo* — se borran todas las partes mal grabadas y se descarga el VOD entero como reemplazo único.
+
+### `vk-vod-manual.py` (nuevo)
+
+Script standalone con dos subcomandos, reutiliza `.env` y helpers de `kala-stream-download.py` vía el mismo truco `importlib` que ya usan los tests (`sanitize_name`, `dated_archive_subfolder`, `piero_public_url`, `piero_display_name`, `PieroUploadManifest`/`locked_json_file`) — cero cambios al downloader principal para que exista.
+
+- **`cleanup <nombre1> [<nombre2> ...]`**: antes de borrar nada, busca en `ps aux` procesos (`HandBrakeCLI`/`rsync`/`ssh`) que mencionen alguno de los nombres — si hay, pide confirmación y los mata (`SIGTERM`) antes de tocar archivos, para no borrar algo que otro proceso está escribiendo/leyendo en ese momento. Luego busca y muestra qué existe en 4 ubicaciones (Upload local + `.handbrake.log`, OneDrive, video en Piero, portadas en Piero — que viven en un árbol espejo `/archive/drive/posters/<AÑO>/<MES>/`, NO junto al video) y pide confirmación antes de borrar. Si el nombre calza con el patrón `<título> (N)_vk`, también quita esa clave del manifiesto — pero solo si `N` coincide exactamente con el contador actual (si no, alguien más ya avanzó el contador y no corresponde tocarlo). Al final recuerda revisar el catálogo web (`resubidos.lolweapon.com`, otro repo/servidor) por si ya indexó el archivo — eso no se automatizó.
+- **`fetch <url-del-vod> <nombre-final>`**: descarga con streamlink, remux+faststart con ffmpeg (mismos flags que `run_ffmpeg_fix`), comprime con HandBrake solo si supera `TWITCH_COMPRESS_MIN_SIZE_GB` (mismo preset), copia a OneDrive, sube a Piero (mismo patrón rsync que `upload-lives.sh`), genera portada, registra la parte en el manifiesto (opt-out con `--no-register-manifest`), y al final imprime la URL pública de Piero. El nombre final lo escribe el usuario a mano — VK reporta títulos genéricos ("test"), así que normalmente es el título de Twitch + `_vk`.
+
+Tests: `test_vk_vod_manual.py`, 22 casos nuevos (nombres/rutas, registro de manifiesto, detección de procesos activos, `cleanup` y `fetch` de punta a punta con subprocess mockeado — cero red/SSH real).
+
+### Aviso automático de multi-parte (`TELEGRAM_NOTIFY_VK_MULTIPART`)
+
+Se evaluó automatizar el flujo completo (detectar el corte, buscar el VOD, reemplazar) pero el paso de "encontrar el VOD correcto sin intervención humana" no es viable sin la API de listado (ver hallazgo arriba). En su lugar, `handle_live_stream()` agenda un chequeo (`threading.Timer`, daemon) para `piero_part_continuation_minutes + 5s` después de cada parte de VK: si para entonces no llegó una parte más con el mismo título (es decir, la sesión ya cerró) y hubo más de una parte en total, notifica por Telegram **una sola vez** con los comandos de `vk-vod-manual.py` ya armados (`cleanup` con todas las partes, `fetch` con el nombre final listo) — al usuario solo le queda pegar la URL del VOD. Cada parte nueva agenda su propio chequeo y automáticamente vuelve obsoleto el anterior (compara contra `_last_recorded_session` al momento de disparar); solo el último chequeo agendado encuentra el estado sin cambios y llega a notificar, así que nunca se manda más de un aviso por sesión sin importar cuántas partes hubo. Requiere `PIERO_UPLOAD_ENABLED=true` (si no hay nada en Piero, no hay nada que limpiar) y respeta el flag `TELEGRAM_NOTIFY_VK_MULTIPART` (default `true`). Solo aplica a VK — Twitch nunca agenda este chequeo.
+
+Tests: 87 → 93 casos (dentro de `test_vk_support.py`) + 22 en `test_vk_vod_manual.py` = 115 en total.
+
 ## Estrategia de commit sugerida
 
 Primero revisar que no haya cambios ajenos. Para el soporte VK:

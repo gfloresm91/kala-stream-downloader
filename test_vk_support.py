@@ -728,6 +728,7 @@ class VkSupportTests(unittest.TestCase):
             "archive_copied",
             "piero_upload_done",
             "piero_upload_error",
+            "multipart_detected",
         ]
         for event in vk_relevant_events:
             self.assertTrue(
@@ -2168,6 +2169,178 @@ class PartContinuationAndTitleBorrowingTests(unittest.TestCase):
             captured["present_date"], "redbreake test", "vk", 1
         )
         self.assertEqual(captured["clean_name"], expected_clean_name)
+
+    @staticmethod
+    def _capturing_timer_factory(sink: list):
+        class _CapturingTimer:
+            def __init__(self, interval, function, args=None, kwargs=None):
+                self.interval = interval
+                self.function = function
+                self.args = args or ()
+                self.kwargs = kwargs or {}
+                self.daemon = False
+
+            def start(self) -> None:
+                sink.append(self)
+
+        return _CapturingTimer
+
+    def run_two_parts(self, temp_dir: str, timers: list, *extra_args: str):
+        recorder = self.make_recorder(temp_dir, *extra_args)
+
+        def fake_streamlink(output_file):
+            output_file.write_bytes(b"data")
+            return 0
+
+        with patch.object(
+            recorder, "run_streamlink_live", side_effect=fake_streamlink
+        ), patch.object(recorder, "start_recording_processing"), patch.object(
+            downloader.threading, "Timer", self._capturing_timer_factory(timers)
+        ):
+            recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+            recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+
+        return recorder
+
+    def test_single_part_schedules_a_check_that_does_not_notify(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            recorder = self.make_recorder(temp_dir)
+            timers: list = []
+
+            def fake_streamlink(output_file):
+                output_file.write_bytes(b"data")
+                return 0
+
+            with patch.object(
+                recorder, "run_streamlink_live", side_effect=fake_streamlink
+            ), patch.object(
+                recorder, "start_recording_processing"
+            ), patch.object(
+                downloader.threading, "Timer", self._capturing_timer_factory(timers)
+            ), patch.object(recorder, "notify_template") as notify_template:
+                recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+
+                self.assertEqual(len(timers), 1)
+                timers[0].function(*timers[0].args, **timers[0].kwargs)
+
+        notify_template.assert_not_called()
+
+    def test_multipart_session_notifies_once_with_all_part_names(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            timers: list = []
+            recorder = self.run_two_parts(temp_dir, timers)
+            date_prefix = recorder._last_recorded_session["date_prefix"]
+
+            with patch.object(recorder, "notify_template") as notify_template:
+                # Solo corre el último chequeo agendado (el de la parte 2):
+                # es el que representa "no llegó una parte más".
+                timers[-1].function(*timers[-1].args, **timers[-1].kwargs)
+
+        notify_template.assert_called_once()
+        args, kwargs = notify_template.call_args
+        self.assertEqual(args[0], "multipart_detected")
+        self.assertEqual(kwargs["parts_count"], 2)
+        part_one = downloader.piero_display_name(
+            date_prefix, "redbreake test", "vk", 1
+        ).removesuffix(".mp4")
+        part_two = downloader.piero_display_name(
+            date_prefix, "redbreake test", "vk", 2
+        ).removesuffix(".mp4")
+        self.assertIn(
+            f'python3 vk-vod-manual.py fetch <PEGAR-LINK-DEL-VOD-AQUI> "{part_one}"',
+            kwargs["fetch_command"],
+        )
+        self.assertIn(part_one, kwargs["cleanup_command"])
+        self.assertIn(part_two, kwargs["cleanup_command"])
+
+    def test_stale_check_from_an_earlier_part_does_not_notify_once_superseded(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            timers: list = []
+            recorder = self.run_two_parts(temp_dir, timers)
+            self.assertEqual(len(timers), 2)
+
+            with patch.object(recorder, "notify_template") as notify_template:
+                # El chequeo agendado por la parte 1 llega tarde, después de
+                # que ya existe la parte 2: no debe avisar (quedó superado).
+                timers[0].function(*timers[0].args, **timers[0].kwargs)
+
+        notify_template.assert_not_called()
+
+    def test_multipart_notification_disabled_by_flag(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            timers: list = []
+            self.run_two_parts(
+                temp_dir, timers, "--no-telegram-notify-vk-multipart"
+            )
+
+        self.assertEqual(timers, [])
+
+    def test_multipart_notification_requires_piero_upload_enabled(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--no-piero-upload-enabled",
+                "--no-telegram-notify-startup",
+                "--no-telegram-notify-live",
+                "--no-telegram-notify-recording-started",
+                "--no-telegram-notify-recording-done",
+            )
+            recorder = downloader.VkRecorder(cfg)
+            recorder.ensure_directories()
+            timers: list = []
+
+            def fake_streamlink(output_file):
+                output_file.write_bytes(b"data")
+                return 0
+
+            with patch.object(
+                recorder, "run_streamlink_live", side_effect=fake_streamlink
+            ), patch.object(
+                recorder, "start_recording_processing"
+            ), patch.object(
+                downloader.threading, "Timer", self._capturing_timer_factory(timers)
+            ):
+                recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+
+        self.assertEqual(timers, [])
+
+    def test_twitch_never_schedules_a_multipart_check(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-manifest-path",
+                str(Path(temp_dir) / "manifest.json"),
+                "--piero-pending-queue-path",
+                str(Path(temp_dir) / "pending.json"),
+                "--piero-upload-log-path",
+                str(Path(temp_dir) / "piero.log"),
+                "--no-telegram-notify-startup",
+                "--no-telegram-notify-live",
+                "--no-telegram-notify-recording-started",
+                "--no-telegram-notify-recording-done",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.ensure_directories()
+            timers: list = []
+
+            def fake_streamlink(output_file):
+                output_file.write_bytes(b"data")
+                return 0
+
+            with patch.object(
+                recorder, "run_streamlink_live", side_effect=fake_streamlink
+            ), patch.object(
+                recorder, "start_recording_processing"
+            ), patch.object(
+                downloader.threading, "Timer", self._capturing_timer_factory(timers)
+            ):
+                recorder.handle_live_stream({"title": "Titulo", "game_name": "Otro"})
+
+        self.assertEqual(timers, [])
 
 
 class CrossProcessLockingTests(unittest.TestCase):

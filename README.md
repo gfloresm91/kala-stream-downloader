@@ -418,7 +418,13 @@ Log dedicado para esta subida (por defecto `logs/piero-upload.log`), separado de
 
 Archivo JSON (por defecto `logs/piero-upload-manifest.json`) que numera partes correlativas por fecha+título+plataforma. Siempre se numera, incluida la primera parte (`20260902_Titulo (1).mp4` / `20260902_Titulo (1)_vk.mp4`); si el mismo título se repite el mismo día (por ejemplo, un corte y reconexión), la siguiente subida usa `(2)`, `(3)`, etc. antes del sufijo `_vk` si corresponde. El downloader no puede saber de antemano cuántas partes tendrá un directo, así que no genera el formato `(N-M)`; si lo quieres así, ajusta el nombre a mano una vez que sepas el total.
 
+`PIERO_PART_CONTINUATION_MINUTES`
+
+Ventana (en minutos, por defecto `10`) para considerar que un directo que reaparece en vivo con el mismo título es una reconexión del mismo corte (streamlink/CDN) en vez de un directo nuevo. Dentro de esa ventana, la parte nueva reutiliza la fecha de referencia de la parte anterior para numerar, así la secuencia sigue `(1)`, `(2)`... aunque el corte haya cruzado la medianoche — en vez de reiniciar el contador solo porque cambió la fecha de calendario. Solo afecta el nombre "limpio" hacia Piero/OneDrive/comprimido, no el nombre interno de la grabación.
+
 Nota operativa: `upload-lives.sh` sigue existiendo como herramienta manual (útil para reprocesar fechas viejas o backfill). Si activas `PIERO_UPLOAD_ENABLED`, evita correr `upload-lives.sh` sobre los mismos directos para no subirlos dos veces.
+
+Si un directo de VK queda grabado en varias partes por un corte de streamlink/CDN, [vk-vod-manual.py](vk-vod-manual.py) borra los artefactos de las partes malas y descarga el VOD completo directo desde VK como reemplazo (ver `TELEGRAM_NOTIFY_VK_MULTIPART` más abajo y el incidente del 17-sep-2026 en `docs/vk-multiplatform-recording-plan.md`).
 
 `PIERO_PENDING_QUEUE_PATH`
 
@@ -485,6 +491,10 @@ Notifica errores fatales o fallos relevantes, aunque el script pueda seguir moni
 `TELEGRAM_NOTIFY_PIERO_UPLOAD`
 
 Notifica cuando una subida a Piero termina correctamente (`piero_upload_done`). Es independiente de `TELEGRAM_NOTIFY_POST_TASKS`, para poder activar o desactivar solo este aviso sin afectar chat/VOD/compresión/archivado. Por defecto `true`.
+
+`TELEGRAM_NOTIFY_VK_MULTIPART`
+
+Solo VK: notifica cuando un directo quedó grabado en más de una parte (probable corte de streamlink/CDN) y no llegó una parte más dentro de la ventana de continuación (`PIERO_PART_CONTINUATION_MINUTES`). El mensaje trae los comandos de [vk-vod-manual.py](vk-vod-manual.py) ya armados con los nombres de todas las partes — solo falta pegar la URL del VOD de VK. Requiere `PIERO_UPLOAD_ENABLED=true` (si no hay nada en Piero, no hay nada que limpiar). Por defecto `true`.
 
 `TELEGRAM_TEMPLATES_PATH`
 

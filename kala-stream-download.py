@@ -312,6 +312,13 @@ DEFAULT_TELEGRAM_TEMPLATES = {
         "Las subidas van a fallar hasta que se resuelva.\n"
         "Detalle: {details}"
     ),
+    "multipart_detected": (
+        "VK grabo {parts_count} partes esta noche para \"{stream_title}\" "
+        "(probable corte de streamlink/CDN, no un corte real del directo).\n\n"
+        "Si tienes el VOD completo de VK, ejecuta:\n\n"
+        "{cleanup_command}\n\n"
+        "{fetch_command}"
+    ),
 }
 
 
@@ -431,6 +438,7 @@ class Config:
     telegram_notify_post_tasks: bool
     telegram_notify_errors: bool
     telegram_notify_piero_upload: bool
+    telegram_notify_vk_multipart: bool
     telegram_templates_path: Path | None
     vk_enabled: bool
     vk_stream_url: str
@@ -974,6 +982,7 @@ class TwitchRecorder:
         # anterior, reutilizando su fecha de referencia en vez de reiniciar
         # el contador con la fecha actual.
         numbering_date = present_date
+        is_continuation = False
         previous_session = self._last_recorded_session
         if (
             previous_session is not None
@@ -982,16 +991,34 @@ class TwitchRecorder:
             <= self.cfg.piero_part_continuation_minutes * 60
         ):
             numbering_date = previous_session["date_prefix"]
+            is_continuation = True
 
         clean_name = None
         if self.cfg.piero_upload_enabled or self.cfg.clean_artifact_names:
             clean_name = self.build_piero_display_name(numbering_date, piero_stream_title)
 
+        part_count = (previous_session["part_count"] + 1) if is_continuation else 1
+
         self._last_recorded_session = {
             "title": piero_stream_title,
             "date_prefix": numbering_date,
             "ended_at": stream_finished_at,
+            "part_count": part_count,
         }
+
+        # Aviso de "posible corte, no directo multi-parte real": se agenda un
+        # chequeo para dentro de la ventana de continuación + margen. Si para
+        # entonces no llegó una parte más (self._last_recorded_session sigue
+        # siendo exactamente esta), y hubo más de una parte en total, se
+        # notifica una sola vez con los comandos ya armados para
+        # vk-vod-manual.py. Ver incidente del 17-sep-2026.
+        if self.platform == "vk" and self.cfg.piero_upload_enabled and self.cfg.telegram_notify_vk_multipart:
+            self._schedule_multipart_check(
+                date_prefix=numbering_date,
+                title=piero_stream_title,
+                part_count=part_count,
+                ended_at=stream_finished_at,
+            )
 
         self.start_recording_processing(
             recorded_file=recorded_file,
@@ -1578,6 +1605,59 @@ class TwitchRecorder:
         key = f"{present_date}|{sanitized_title}|{self.platform}"
         part_number = self.piero_manifest.next_part_number(key)
         return piero_display_name(present_date, stream_title, self.platform, part_number)
+
+    def _schedule_multipart_check(
+        self, *, date_prefix: str, title: str, part_count: int, ended_at: datetime
+    ) -> None:
+        delay_seconds = self.cfg.piero_part_continuation_minutes * 60 + 5
+        timer = threading.Timer(
+            delay_seconds,
+            self._notify_if_multipart_session_ended,
+            kwargs={
+                "date_prefix": date_prefix,
+                "title": title,
+                "part_count": part_count,
+                "ended_at": ended_at,
+            },
+        )
+        timer.daemon = True
+        timer.start()
+
+    def _notify_if_multipart_session_ended(
+        self, *, date_prefix: str, title: str, part_count: int, ended_at: datetime
+    ) -> None:
+        current = self._last_recorded_session
+        if (
+            current is None
+            or current["title"] != title
+            or current["date_prefix"] != date_prefix
+            or current["ended_at"] != ended_at
+        ):
+            # Llegó una parte más después de agendar este chequeo (o cambió
+            # de sesión): esta ya no es la última parte, no corresponde
+            # avisar acá — lo hará el chequeo agendado por esa parte nueva.
+            return
+
+        if part_count <= 1:
+            return
+
+        cleanup_args = " \\\n".join(
+            f'  "{piero_display_name(date_prefix, title, self.platform, n).removesuffix(".mp4")}"'
+            for n in range(1, part_count + 1)
+        )
+        cleanup_command = f"python3 vk-vod-manual.py cleanup \\\n{cleanup_args}"
+
+        fetch_name = piero_display_name(date_prefix, title, self.platform, 1).removesuffix(".mp4")
+        fetch_command = f'python3 vk-vod-manual.py fetch <PEGAR-LINK-DEL-VOD-AQUI> "{fetch_name}"'
+
+        self.notify_template(
+            "multipart_detected",
+            channel=self.cfg.username,
+            stream_title=title,
+            parts_count=part_count,
+            cleanup_command=cleanup_command,
+            fetch_command=fetch_command,
+        )
 
     def upload_to_piero(
         self,
@@ -2408,6 +2488,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Notifica cuando una subida a Piero termina correctamente.",
     )
     parser.add_argument(
+        "--telegram-notify-vk-multipart",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("TELEGRAM_NOTIFY_VK_MULTIPART", True),
+        help=(
+            "Notifica, con los comandos ya armados, cuando un directo de VK "
+            "quedo grabado en mas de una parte (probable corte de streamlink/"
+            "CDN) — para recuperarlo manualmente con vk-vod-manual.py."
+        ),
+    )
+    parser.add_argument(
         "--telegram-templates-path",
         default=os.getenv(
             "TELEGRAM_TEMPLATES_PATH",
@@ -2493,6 +2583,7 @@ def build_config(args: argparse.Namespace) -> Config:
         telegram_notify_post_tasks=args.telegram_notify_post_tasks,
         telegram_notify_errors=args.telegram_notify_errors,
         telegram_notify_piero_upload=args.telegram_notify_piero_upload,
+        telegram_notify_vk_multipart=args.telegram_notify_vk_multipart,
         telegram_templates_path=(
             resolve_project_path(args.telegram_templates_path)
             if args.telegram_templates_path
