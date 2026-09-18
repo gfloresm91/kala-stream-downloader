@@ -430,12 +430,14 @@ class Config:
     telegram_bot_token: str
     telegram_chat_id: str
     telegram_message_thread_id: int | None
+    telegram_tech_message_thread_id: int | None
     telegram_notify_startup: bool
     telegram_notify_live: bool
     telegram_notify_recording_started: bool
     telegram_notify_recording_done: bool
     telegram_notify_processed: bool
     telegram_notify_post_tasks: bool
+    telegram_notify_archive: bool
     telegram_notify_errors: bool
     telegram_notify_piero_upload: bool
     telegram_notify_vk_multipart: bool
@@ -466,30 +468,38 @@ class TelegramNotifier:
             and bool(self.cfg.telegram_chat_id)
         )
 
-    def send(self, message: str) -> None:
+    def send(self, message: str, *, audience: str = "technical") -> None:
         if not self.enabled:
             return
 
         worker = threading.Thread(
             target=self.send_sync,
             args=(message,),
+            kwargs={"audience": audience},
             daemon=True,
             name="telegram-notifier",
         )
         worker.start()
 
-    def send_sync(self, message: str) -> None:
+    def send_sync(self, message: str, *, audience: str = "technical") -> None:
         if not self.enabled:
             return
 
         url = f"https://api.telegram.org/bot{self.cfg.telegram_bot_token}/sendMessage"
+        # "technical" va al topic dedicado si esta configurado
+        # (TELEGRAM_TECH_MESSAGE_THREAD_ID); si no, cae en el mismo topic de
+        # siempre — asi el cambio no rompe nada para quien no lo configure.
+        thread_id = self.cfg.telegram_message_thread_id
+        if audience == "technical" and self.cfg.telegram_tech_message_thread_id is not None:
+            thread_id = self.cfg.telegram_tech_message_thread_id
+
         payload = {
             "chat_id": self.cfg.telegram_chat_id,
             "text": message,
             "disable_web_page_preview": True,
         }
-        if self.cfg.telegram_message_thread_id is not None:
-            payload["message_thread_id"] = self.cfg.telegram_message_thread_id
+        if thread_id is not None:
+            payload["message_thread_id"] = thread_id
 
         try:
             resp = requests.post(url, data=payload, timeout=self.cfg.request_timeout)
@@ -606,22 +616,25 @@ class TwitchRecorder:
         except Exception as exc:
             raise ValueError(f"Timezone inválida: {self.cfg.timezone_name}") from exc
 
-    def notify(self, message: str, *, errors_only: bool = False) -> None:
+    def notify(
+        self, message: str, *, errors_only: bool = False, audience: str = "technical"
+    ) -> None:
         if errors_only and not self.cfg.telegram_notify_errors:
             return
-        self.notifier.send(message)
+        self.notifier.send(message, audience=audience)
 
     def notify_template(
         self,
         template_name: str,
         *,
         errors_only: bool = False,
+        audience: str = "technical",
         **values: object,
     ) -> None:
         message = self.template_renderer.render(
             template_name, platform=self.platform, **values
         )
-        self.notify(message, errors_only=errors_only)
+        self.notify(message, errors_only=errors_only, audience=audience)
 
     def log_telegram_templates_path(self) -> None:
         if not self.cfg.telegram_templates_path:
@@ -1546,7 +1559,7 @@ class TwitchRecorder:
         if self.cfg.archive_processed_mode == "move":
             shutil.move(str(processed_file), str(archive_target))
             logging.info("Archivo procesado movido a: %s", archive_target)
-            if self.cfg.telegram_notify_post_tasks:
+            if self.cfg.telegram_notify_archive:
                 self.notify_template(
                     "archive_moved",
                     channel=self.cfg.username,
@@ -1555,12 +1568,13 @@ class TwitchRecorder:
                     archive_target=archive_target,
                     archive_target_name=archive_target.name,
                     archive_public_url=self.cfg.archive_public_url,
+                    audience="public",
                 )
             return
 
         shutil.copy2(processed_file, archive_target)
         logging.info("Archivo procesado copiado a: %s", archive_target)
-        if self.cfg.telegram_notify_post_tasks:
+        if self.cfg.telegram_notify_archive:
             self.notify_template(
                 "archive_copied",
                 channel=self.cfg.username,
@@ -1569,6 +1583,7 @@ class TwitchRecorder:
                 archive_target=archive_target,
                 archive_target_name=archive_target.name,
                 archive_public_url=self.cfg.archive_public_url,
+                audience="public",
             )
 
     def check_piero_connectivity(self) -> None:
@@ -1766,6 +1781,7 @@ class TwitchRecorder:
                 piero_public_url=piero_public_url(
                     self.cfg.piero_public_base_url, present_date, display_name
                 ),
+                audience="public",
             )
 
     def start_post_stream_tasks(
@@ -2447,6 +2463,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=env_optional_int("TELEGRAM_MESSAGE_THREAD_ID"),
     )
     parser.add_argument(
+        "--telegram-tech-message-thread-id",
+        type=int,
+        default=env_optional_int("TELEGRAM_TECH_MESSAGE_THREAD_ID"),
+        help=(
+            "Topic separado para notificaciones tecnicas (compresion, errores, "
+            "chat/VOD, aviso de VK multi-parte, etc). Si no se indica, usan el "
+            "mismo topic que las notificaciones publicas."
+        ),
+    )
+    parser.add_argument(
         "--telegram-notify-startup",
         action=argparse.BooleanOptionalAction,
         default=env_bool("TELEGRAM_NOTIFY_STARTUP", True),
@@ -2475,6 +2501,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--telegram-notify-post-tasks",
         action=argparse.BooleanOptionalAction,
         default=env_bool("TELEGRAM_NOTIFY_POST_TASKS", True),
+    )
+    parser.add_argument(
+        "--telegram-notify-archive",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("TELEGRAM_NOTIFY_ARCHIVE", True),
+        help="Notifica cuando el archivo procesado se copia/mueve a OneDrive.",
     )
     parser.add_argument(
         "--telegram-notify-errors",
@@ -2575,12 +2607,14 @@ def build_config(args: argparse.Namespace) -> Config:
         telegram_bot_token=args.telegram_bot_token,
         telegram_chat_id=args.telegram_chat_id,
         telegram_message_thread_id=args.telegram_message_thread_id,
+        telegram_tech_message_thread_id=args.telegram_tech_message_thread_id,
         telegram_notify_startup=args.telegram_notify_startup,
         telegram_notify_live=args.telegram_notify_live,
         telegram_notify_recording_started=args.telegram_notify_recording_started,
         telegram_notify_recording_done=args.telegram_notify_recording_done,
         telegram_notify_processed=args.telegram_notify_processed,
         telegram_notify_post_tasks=args.telegram_notify_post_tasks,
+        telegram_notify_archive=args.telegram_notify_archive,
         telegram_notify_errors=args.telegram_notify_errors,
         telegram_notify_piero_upload=args.telegram_notify_piero_upload,
         telegram_notify_vk_multipart=args.telegram_notify_vk_multipart,

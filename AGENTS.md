@@ -56,7 +56,7 @@ python3 -m py_compile kala-stream-download.py cleanup-recorded.py vk-vod-manual.
 python3 -m unittest -v test_vk_support.py test_vk_vod_manual.py
 ```
 
-115 tests al momento de escribir esto (93 del downloader + 22 de `vk-vod-manual.py`), cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
+122 tests al momento de escribir esto (100 del downloader + 22 de `vk-vod-manual.py`), cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
 
 **Gotcha de test recurrente** (lo cometí dos veces en este proyecto): con `with TemporaryDirectory() as temp_dir:`, cualquier aserción que lea archivos (`.is_file()`, `.read_bytes()`, `.read_text()`) debe quedar **dentro** del bloque `with`. Fuera de él, el directorio ya se borró y la aserción falla con `FileNotFoundError` aunque la lógica de producción esté bien. Revisa la indentación con cuidado.
 
@@ -134,7 +134,7 @@ Para saber si un cambio de `.env` ya fue tomado por el proceso corriendo: compar
 
 - **Piero** (NAS propio): alias SSH `piero`, ya configurado sin password (`ssh piero` funciona en batch mode). Ruta base `/archive/drive`, estructura `AÑO/MM - MES/`. Generador de portadas en `/home/piero/tools/generate-vod-posters.py` (acepta ruta absoluta como argumento posicional). Público de solo lectura en `https://drive.kala-vods.com/` (todo el árbol de `/archive/drive`, sin autenticación) — verificado en vivo, no asumido.
 - **OneDrive**: la carpeta de archivado (`TWITCH_ARCHIVE_PROCESSED_PATH`) está sincronizada por el cliente nativo de OneDrive. El downloader solo copia el archivo local; la subida a la nube la hace OneDrive por su cuenta, fuera de nuestro control.
-- **Telegram**: notificaciones opcionales, granulares por tipo de evento (`TELEGRAM_NOTIFY_*`) y ahora también por plataforma (ver templates).
+- **Telegram**: notificaciones opcionales, granulares por tipo de evento (`TELEGRAM_NOTIFY_*`) y ahora también por plataforma (ver templates). Desde el 18-sep-2026, también por audiencia: cada `notify_template(...)` lleva `audience="public"` (solo `archive_moved`/`archive_copied`/`piero_upload_done` — lo que le sirve a la audiencia) o el default `"technical"` (todo el resto). Lo técnico va a `TELEGRAM_TECH_MESSAGE_THREAD_ID` si está configurado; si no, cae en el mismo topic de siempre. `kala-bot` (repo separado, mismo bot/chat/topic) tiene el mismo mecanismo (`TELEGRAM_TECH_THREAD_ID`, opción `audience` en `sendMessage`) para `sendLifecycle`/`sendError`.
 
 ## Templates de Telegram
 

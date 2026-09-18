@@ -2343,6 +2343,143 @@ class PartContinuationAndTitleBorrowingTests(unittest.TestCase):
         self.assertEqual(timers, [])
 
 
+class TelegramAudienceRoutingTests(unittest.TestCase):
+    """18-sep-2026: separacion de notificaciones "publicas" (relevantes para
+    la audiencia: OneDrive copiado, subida a Piero OK) de las "tecnicas"
+    (todo el resto: errores, compresion, chat/VOD, aviso de VK multi-parte).
+    Las tecnicas van a un topic de Telegram separado si esta configurado
+    (TELEGRAM_TECH_MESSAGE_THREAD_ID); si no, caen en el mismo topic de
+    siempre — cambio no disruptivo por default."""
+
+    def build_notifier_cfg(self, temp_dir: str, *extra_args: str):
+        return build_test_config(
+            temp_dir,
+            "--telegram-notifications-enabled",
+            "--telegram-bot-token",
+            "token123",
+            "--telegram-chat-id",
+            "chat123",
+            "--telegram-message-thread-id",
+            "10",
+            *extra_args,
+        )
+
+    def test_public_audience_always_uses_the_main_thread(self) -> None:
+        cfg = self.build_notifier_cfg(
+            "/tmp", "--telegram-tech-message-thread-id", "20"
+        )
+        notifier = downloader.TelegramNotifier(cfg)
+
+        with patch.object(downloader.requests, "post") as post:
+            notifier.send_sync("hola", audience="public")
+
+        self.assertEqual(post.call_args.kwargs["data"]["message_thread_id"], 10)
+
+    def test_technical_audience_uses_the_tech_thread_when_configured(self) -> None:
+        cfg = self.build_notifier_cfg(
+            "/tmp", "--telegram-tech-message-thread-id", "20"
+        )
+        notifier = downloader.TelegramNotifier(cfg)
+
+        with patch.object(downloader.requests, "post") as post:
+            notifier.send_sync("hola", audience="technical")
+
+        self.assertEqual(post.call_args.kwargs["data"]["message_thread_id"], 20)
+
+    def test_technical_audience_falls_back_to_the_main_thread_when_unconfigured(
+        self,
+    ) -> None:
+        cfg = self.build_notifier_cfg("/tmp")
+        notifier = downloader.TelegramNotifier(cfg)
+
+        with patch.object(downloader.requests, "post") as post:
+            notifier.send_sync("hola", audience="technical")
+
+        self.assertEqual(post.call_args.kwargs["data"]["message_thread_id"], 10)
+
+    def test_notify_defaults_to_technical_audience(self) -> None:
+        cfg = self.build_notifier_cfg("/tmp", "--telegram-tech-message-thread-id", "20")
+        recorder = downloader.TwitchRecorder(cfg)
+
+        with patch.object(recorder, "notifier") as notifier:
+            recorder.notify("hola")
+
+        self.assertEqual(notifier.send.call_args.kwargs.get("audience"), "technical")
+
+    def test_archive_copied_is_public_and_gated_by_its_own_flag(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            archive_dir = Path(temp_dir) / "onedrive"
+            cfg = build_test_config(
+                temp_dir,
+                "--archive-processed-enabled",
+                "--archive-processed-path",
+                str(archive_dir),
+                "--archive-processed-mode",
+                "copy",
+                "--no-telegram-notify-post-tasks",
+                "--telegram-notify-archive",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.processed_root.mkdir(parents=True, exist_ok=True)
+            processed_file = recorder.processed_root / "20260904_clip.mp4"
+            processed_file.write_bytes(b"data")
+
+            with patch.object(recorder, "notify_template") as notify_template:
+                recorder.archive_processed_file(processed_file, "20260904")
+
+        notify_template.assert_called_once()
+        args, kwargs = notify_template.call_args
+        self.assertEqual(args[0], "archive_copied")
+        self.assertEqual(kwargs.get("audience"), "public")
+
+    def test_archive_copied_is_skipped_when_its_own_flag_is_off(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            archive_dir = Path(temp_dir) / "onedrive"
+            cfg = build_test_config(
+                temp_dir,
+                "--archive-processed-enabled",
+                "--archive-processed-path",
+                str(archive_dir),
+                "--archive-processed-mode",
+                "copy",
+                "--telegram-notify-post-tasks",
+                "--no-telegram-notify-archive",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.processed_root.mkdir(parents=True, exist_ok=True)
+            processed_file = recorder.processed_root / "20260904_clip.mp4"
+            processed_file.write_bytes(b"data")
+
+            with patch.object(recorder, "notify_template") as notify_template:
+                recorder.archive_processed_file(processed_file, "20260904")
+
+        notify_template.assert_not_called()
+
+    def test_piero_upload_done_is_public(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-manifest-path",
+                str(Path(temp_dir) / "manifest.json"),
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            artifact = Path(temp_dir) / "video.mp4"
+            artifact.write_bytes(b"data")
+
+            with patch.object(downloader.subprocess, "run") as run_mock, patch.object(
+                recorder, "notify_template"
+            ) as notify_template:
+                run_mock.return_value = CompletedProcess([], 0)
+                recorder._upload_to_piero(
+                    artifact, "20260904", "Titulo", downloader.logging.getLogger("test")
+                )
+
+        calls = [c for c in notify_template.call_args_list if c.args[0] == "piero_upload_done"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].kwargs.get("audience"), "public")
+
+
 class CrossProcessLockingTests(unittest.TestCase):
     """Concurrencia real entre PROCESOS del sistema operativo (no threads),
     para validar que el fcntl.flock agregado el 13-sep-2026 realmente evita

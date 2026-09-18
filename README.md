@@ -460,6 +460,10 @@ ID opcional del topic/thread dentro de un supergrupo de Telegram. Déjalo vacío
 
 Para enviar a un topic de Telegram necesitas `TELEGRAM_CHAT_ID` con el ID del grupo o supergrupo y `TELEGRAM_MESSAGE_THREAD_ID` con el ID del topic. Si envías a un chat, canal o grupo sin topics, deja `TELEGRAM_MESSAGE_THREAD_ID=` vacío.
 
+`TELEGRAM_TECH_MESSAGE_THREAD_ID`
+
+Topic separado y opcional (18-sep-2026) para notificaciones **técnicas**: todos los errores, `chat_downloaded`/`vod_downloaded`, `compression_started`/`compression_done`, `post_stream_vod_not_found`, `multipart_detected`, y (si algún día los activas) `startup`/`live`/`recording_started`/`recording_done`/`processed`. La idea es separar lo que le sirve a la audiencia (OneDrive copiado, subida a Piero OK, y lo que manda `kala-bot`: en vivo/offline/YouTube/schedule) de lo que es solo operativo para vos. Si lo dejas vacío, las notificaciones técnicas caen en `TELEGRAM_MESSAGE_THREAD_ID` igual que las públicas — no rompe nada si no lo configuras.
+
 `TELEGRAM_NOTIFY_STARTUP`
 
 Notifica cuando el script inicia y queda monitoreando.
@@ -482,7 +486,11 @@ Notifica cuando `ffmpeg` termina de generar el video procesado.
 
 `TELEGRAM_NOTIFY_POST_TASKS`
 
-Notifica tareas secundarias completadas, como chat descargado, VOD descargado, compresión iniciada/terminada y archivado.
+Notifica tareas secundarias completadas: chat descargado, VOD descargado, compresión iniciada/terminada, y `post_stream_vod_not_found`. Siempre va al topic **técnico** (ver `TELEGRAM_TECH_MESSAGE_THREAD_ID`) — el archivado a OneDrive salió de este flag, tiene el suyo propio (`TELEGRAM_NOTIFY_ARCHIVE`) porque es información relevante para la audiencia, no solo para vos.
+
+`TELEGRAM_NOTIFY_ARCHIVE`
+
+Notifica cuando el archivo procesado se copia o mueve a OneDrive (`archive_copied`/`archive_moved`). A diferencia del resto de `TELEGRAM_NOTIFY_POST_TASKS`, este aviso va al topic **público** de siempre — es justamente el tipo de información que le interesa a la audiencia. Por defecto `true`.
 
 `TELEGRAM_NOTIFY_ERRORS`
 
@@ -490,11 +498,11 @@ Notifica errores fatales o fallos relevantes, aunque el script pueda seguir moni
 
 `TELEGRAM_NOTIFY_PIERO_UPLOAD`
 
-Notifica cuando una subida a Piero termina correctamente (`piero_upload_done`). Es independiente de `TELEGRAM_NOTIFY_POST_TASKS`, para poder activar o desactivar solo este aviso sin afectar chat/VOD/compresión/archivado. Por defecto `true`.
+Notifica cuando una subida a Piero termina correctamente (`piero_upload_done`). Es independiente de `TELEGRAM_NOTIFY_POST_TASKS`, para poder activar o desactivar solo este aviso sin afectar chat/VOD/compresión/archivado. Va al topic **público** — es la otra notificación, junto con `TELEGRAM_NOTIFY_ARCHIVE`, que le interesa a la audiencia. Por defecto `true`.
 
 `TELEGRAM_NOTIFY_VK_MULTIPART`
 
-Solo VK: notifica cuando un directo quedó grabado en más de una parte (probable corte de streamlink/CDN) y no llegó una parte más dentro de la ventana de continuación (`PIERO_PART_CONTINUATION_MINUTES`). El mensaje trae los comandos de [vk-vod-manual.py](vk-vod-manual.py) ya armados con los nombres de todas las partes — solo falta pegar la URL del VOD de VK. Requiere `PIERO_UPLOAD_ENABLED=true` (si no hay nada en Piero, no hay nada que limpiar). Por defecto `true`.
+Solo VK: notifica cuando un directo quedó grabado en más de una parte (probable corte de streamlink/CDN) y no llegó una parte más dentro de la ventana de continuación (`PIERO_PART_CONTINUATION_MINUTES`). El mensaje trae los comandos de [vk-vod-manual.py](vk-vod-manual.py) ya armados con los nombres de todas las partes — solo falta pegar la URL del VOD de VK. Requiere `PIERO_UPLOAD_ENABLED=true` (si no hay nada en Piero, no hay nada que limpiar). Va al topic **técnico** (trae comandos de terminal, no tiene sentido para la audiencia). Por defecto `true`.
 
 `TELEGRAM_TEMPLATES_PATH`
 

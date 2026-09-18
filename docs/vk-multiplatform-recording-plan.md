@@ -682,6 +682,23 @@ Se evaluó automatizar el flujo completo (detectar el corte, buscar el VOD, reem
 
 Tests: 87 → 93 casos (dentro de `test_vk_support.py`) + 22 en `test_vk_vod_manual.py` = 115 en total.
 
+## Notificaciones públicas vs técnicas (18-sep-2026)
+
+La gente que sigue los directos se quejó de "mucho spam" en el chat de Telegram. Investigando el problema completo (pedido explícito: listar TODO lo que llega a ese chat antes de tocar nada) salieron dos hallazgos:
+
+1. **`kala-bot`** (repo separado, `/Users/gabriel/Developer/kala-apps/kala-bot`) manda al **mismo bot, chat y topic de Telegram** que este downloader — confirmado comparando `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`/thread de ambos `.env` sin imprimir los valores reales (solo comparación booleana). Manda "🔴 EN DIRECTO"/offline de Twitch (EventSub, una vez por stream real, sin relación con las partes de VK) y opcionalmente recordatorios de horario y avisos de YouTube.
+2. **`VK_NOTIFICATIONS_ENABLED=false`** en el `.env` real apaga *todas* las notificaciones VK del downloader — incluida `multipart_detected` del incidente anterior, que nunca llegó a mandarse la noche del 17-sep aunque el mecanismo interno funcionó bien. No es un bug, es una consecuencia de ese flag; queda anotado por si algún día se quiere replantear.
+
+**Decisión (con Gabriel) sobre qué es "público" (le sirve a la audiencia) vs "técnico" (solo a él)**: público = `archive_copied`/`archive_moved` (OneDrive), `piero_upload_done` (Piero), y del lado de `kala-bot`: en vivo/offline de Twitch, videos/Shorts de YouTube, recordatorio de horario. Todo el resto —absolutamente todos los errores incluidos— es técnico.
+
+Se evaluó consolidar los avisos técnicos en un solo mensaje por directo en vez de uno por sub-evento, pero se descartó: no hay un punto natural de "esto ya terminó" sin agregar un timeout (y si algo falla a mitad de camino, el mensaje consolidado nunca se manda), y como el canal técnico solo lo lee Gabriel, no hay audiencia a la que protegerle el ruido — el costo de la espera no se justifica.
+
+**Implementación**: cada notificación ahora lleva una `audience` (`"public"` o default `"technical"`). Nuevo `TELEGRAM_TECH_MESSAGE_THREAD_ID` (opcional): si no se configura, lo técnico cae en el mismo topic de siempre — cambio no disruptivo por default, solo se activa si Gabriel crea el topic nuevo y configura el ID. `archive_copied`/`archive_moved` salieron de `TELEGRAM_NOTIFY_POST_TASKS` (que ahora es 100% técnico: chat/VOD descargado, compresión, `post_stream_vod_not_found`) a su propio flag `TELEGRAM_NOTIFY_ARCHIVE`, porque antes no había forma de activar uno sin el otro. `piero_upload_done` ya tenía flag propio, solo se le agregó `audience="public"`. `multipart_detected` queda técnico (trae comandos de terminal, no tiene sentido para la audiencia).
+
+Mismo mecanismo espejado en `kala-bot`: `TelegramClient.sendMessage(text, { audience })` (default `"public"`, ya que ahí la mayoría de los llamados —live/offline/schedule/YouTube— son públicos), nueva `TELEGRAM_TECH_THREAD_ID`, y `sendLifecycle`/`sendError` pasan `audience: "technical"`. Ese repo no tiene suite de tests (solo `node --check`); se verificó el ruteo con un smoke test manual (mock de `fetch`) antes de commitear, no versionado.
+
+Tests: 93 → 100 casos en `test_vk_support.py` (nueva clase `TelegramAudienceRoutingTests`, 7 casos: ruteo público/técnico con y sin topic técnico configurado, default de `notify()`, `archive_copied` con su flag propio, y que `piero_upload_done` sea público). 115 → 122 en total.
+
 ## Estrategia de commit sugerida
 
 Primero revisar que no haya cambios ajenos. Para el soporte VK:

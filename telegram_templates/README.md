@@ -4,6 +4,10 @@ Cada archivo `.txt` en esta carpeta controla el texto de una notificación de Te
 
 Todos los eventos admiten `{platform}` (`twitch` o `vk`). Las notificaciones VK se controlan con `VK_NOTIFICATIONS_ENABLED` y están desactivadas por defecto.
 
+## Público vs técnico (18-sep-2026)
+
+Cada notificación se manda con una "audiencia": `archive_moved`/`archive_copied` y `piero_upload_done` son **públicas** (le interesan a quien ve los directos) y siempre van al topic de `TELEGRAM_MESSAGE_THREAD_ID`. Todo el resto —errores, `post_tasks`, `multipart_detected`, y `startup`/`live`/`recording_*`/`processed` si algún día los activas— es **técnico** y va a `TELEGRAM_TECH_MESSAGE_THREAD_ID` si lo configuraste (si no, cae en el mismo topic de siempre). Esto no se controla desde estos archivos `.txt`, es un parámetro fijo por evento en el código (`kala-stream-download.py`).
+
 ## Templates específicos por plataforma
 
 Cada evento tiene un template genérico (por ejemplo `live.txt`) que usan tanto Twitch como VK. Si quieres un texto distinto para VK sin tocar el de Twitch, crea un archivo con prefijo `vk_` (por ejemplo `vk_live.txt`): el script lo usa automáticamente en vez del genérico para ese evento, solo para VK. Si no existe el archivo `vk_*.txt`, sigue usando el genérico — no hace falta duplicar todos los templates, solo los que quieras personalizar.
