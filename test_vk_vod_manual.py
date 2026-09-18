@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -251,16 +252,39 @@ class CmdCleanupTests(unittest.TestCase):
         run_ssh.assert_not_called()
 
     def test_deletes_local_files_and_remote_video_and_posters(self) -> None:
+        # El comando remoto se ejecuta con un shell REAL (no solo se
+        # inspecciona el string) para detectar bugs de quoting con nombres
+        # que tienen espacios/parentesis — asi se encontro y se corrigio un
+        # bug real donde el glob de portadas no se borraba (17-sep-2026).
         with TemporaryDirectory() as temp_dir:
-            cfg = build_cfg(temp_dir)
+            cfg = build_cfg(temp_dir, piero_remote_base_path=str(Path(temp_dir) / "piero_remote"))
             cfg["upload_dir"].mkdir(parents=True, exist_ok=True)
             name = "20260917_HAN ESCUCHADO HABLAR DEL ANIME (3)_vk"
+
             local_mp4 = cfg["upload_dir"] / f"{name}.mp4"
             local_mp4.write_bytes(b"x")
             onedrive_dir = cfg["archive_path"] / "2026" / "09 - SEPTIEMBRE"
             onedrive_dir.mkdir(parents=True, exist_ok=True)
             onedrive_mp4 = onedrive_dir / f"{name}.mp4"
             onedrive_mp4.write_bytes(b"x")
+
+            remote_video_dir = Path(cfg["piero_remote_base_path"]) / "2026" / "09 - SEPTIEMBRE"
+            remote_video_dir.mkdir(parents=True, exist_ok=True)
+            remote_mp4 = remote_video_dir / f"{name}.mp4"
+            remote_mp4.write_bytes(b"x")
+
+            remote_poster_dir = Path(cfg["piero_remote_base_path"]) / "posters" / "2026" / "09 - SEPTIEMBRE"
+            remote_poster_dir.mkdir(parents=True, exist_ok=True)
+            poster_files = [
+                remote_poster_dir / f"{name}.poster-320.webp",
+                remote_poster_dir / f"{name}.poster.webp",
+                remote_poster_dir / f"{name}.preview.webp",
+            ]
+            for poster_file in poster_files:
+                poster_file.write_bytes(b"x")
+            # No debe tocar las portadas de OTRA parte:
+            unrelated_poster = remote_poster_dir / "20260917_HAN ESCUCHADO HABLAR DEL ANIME (4)_vk.poster.webp"
+            unrelated_poster.write_bytes(b"x")
 
             cfg["piero_manifest_path"].write_text(
                 json.dumps({"20260917|HAN ESCUCHADO HABLAR DEL ANIME|vk": 3}),
@@ -273,7 +297,9 @@ class CmdCleanupTests(unittest.TestCase):
 
             def fake_run_ssh(cfg_, remote_cmd, **kwargs):
                 ssh_calls.append(remote_cmd)
-                return CompletedProcess([], 0)
+                # Ejecuta el comando con un shell real, no un mock, para
+                # validar que el quoting realmente aisla el nombre.
+                return subprocess.run(["sh", "-c", remote_cmd])
 
             with patch.object(
                 tool, "find_related_processes", return_value=[]
@@ -284,12 +310,14 @@ class CmdCleanupTests(unittest.TestCase):
 
             manifest = json.loads(cfg["piero_manifest_path"].read_text(encoding="utf-8"))
 
-        self.assertFalse(local_mp4.exists())
-        self.assertFalse(onedrive_mp4.exists())
-        self.assertEqual(len(ssh_calls), 1)
-        self.assertIn(f"{name}.mp4", ssh_calls[0])
-        self.assertIn(f"{name}.*", ssh_calls[0])
-        self.assertNotIn("20260917|HAN ESCUCHADO HABLAR DEL ANIME|vk", manifest)
+            self.assertFalse(local_mp4.exists())
+            self.assertFalse(onedrive_mp4.exists())
+            self.assertFalse(remote_mp4.exists())
+            for poster_file in poster_files:
+                self.assertFalse(poster_file.exists(), msg=str(poster_file))
+            self.assertTrue(unrelated_poster.exists())
+            self.assertEqual(len(ssh_calls), 1)
+            self.assertNotIn("20260917|HAN ESCUCHADO HABLAR DEL ANIME|vk", manifest)
 
     def test_asks_to_kill_related_processes_before_deleting(self) -> None:
         with TemporaryDirectory() as temp_dir:

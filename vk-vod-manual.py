@@ -365,7 +365,7 @@ def cmd_cleanup(args: argparse.Namespace, cfg: dict) -> None:
 
     local_targets: list[Path] = []
     remote_videos: list[str] = []
-    remote_poster_globs: list[str] = []
+    remote_poster_prefixes: list[str] = []
 
     print("Se va a borrar:")
     for name in names:
@@ -377,7 +377,7 @@ def cmd_cleanup(args: argparse.Namespace, cfg: dict) -> None:
             cfg["archive_path"] / subfolder / f"{name}.mp4" if cfg["archive_path"] else None
         )
         remote_video = f"{cfg['piero_remote_base_path']}/{subfolder.as_posix()}/{name}.mp4"
-        remote_poster_glob = f"{cfg['piero_remote_base_path']}/posters/{subfolder.as_posix()}/{name}.*"
+        remote_poster_prefix = f"{cfg['piero_remote_base_path']}/posters/{subfolder.as_posix()}/{name}"
 
         for candidate in (upload_mp4, upload_log, onedrive_mp4):
             if candidate and candidate.exists():
@@ -387,7 +387,7 @@ def cmd_cleanup(args: argparse.Namespace, cfg: dict) -> None:
         if remote_path_exists(cfg, remote_video):
             print(f"  [piero] {remote_video}")
             remote_videos.append(remote_video)
-        remote_poster_globs.append(remote_poster_glob)
+        remote_poster_prefixes.append(remote_poster_prefix)
 
     if not local_targets and not remote_videos:
         print("No se encontró nada para borrar con esos nombres.")
@@ -403,8 +403,11 @@ def cmd_cleanup(args: argparse.Namespace, cfg: dict) -> None:
     remote_cmd_parts = []
     for remote_video in remote_videos:
         remote_cmd_parts.append(f"rm -fv {shlex.quote(remote_video)}")
-    for remote_poster_glob in remote_poster_globs:
-        remote_cmd_parts.append(f"rm -fv {remote_poster_glob}")
+    for remote_poster_prefix in remote_poster_prefixes:
+        # Se cita el prefijo literal (puede tener espacios/parentesis) y se
+        # deja el "*" final sin comillas para que el shell remoto lo expanda
+        # como glob — quedan pegados en una sola palabra, sin split raro.
+        remote_cmd_parts.append(f"rm -fv {shlex.quote(remote_poster_prefix)}.*")
     if remote_cmd_parts:
         run_ssh(cfg, " ; ".join(remote_cmd_parts))
 
