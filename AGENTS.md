@@ -56,7 +56,9 @@ python3 -m py_compile kala-stream-download.py cleanup-recorded.py vk-vod-manual.
 python3 -m unittest -v test_vk_support.py test_vk_vod_manual.py
 ```
 
-122 tests al momento de escribir esto (100 del downloader + 22 de `vk-vod-manual.py`), cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
+126 tests al momento de escribir esto (104 del downloader + 22 de `vk-vod-manual.py`), cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
+
+**Gotcha de test nuevo (25-sep-2026)**: si simulas un fallo de `subprocess.run` para el rsync a Piero, la subida ahora reintenta con `time.sleep()` real de por medio (backoff exponencial) — sin `patch.object(downloader.time, "sleep")` el test sigue pasando pero tarda ~45s de más por caso. Revisa `PieroUploadRetryTests` como referencia.
 
 **Gotcha de test recurrente** (lo cometí dos veces en este proyecto): con `with TemporaryDirectory() as temp_dir:`, cualquier aserción que lea archivos (`.is_file()`, `.read_bytes()`, `.read_text()`) debe quedar **dentro** del bloque `with`. Fuera de él, el directorio ya se borró y la aserción falla con `FileNotFoundError` aunque la lógica de producción esté bien. Revisa la indentación con cuidado.
 

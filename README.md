@@ -424,6 +424,14 @@ Ventana (en minutos, por defecto `10`) para considerar que un directo que reapar
 
 Nota operativa: `upload-lives.sh` sigue existiendo como herramienta manual (útil para reprocesar fechas viejas o backfill). Si activas `PIERO_UPLOAD_ENABLED`, evita correr `upload-lives.sh` sobre los mismos directos para no subirlos dos veces.
 
+`PIERO_UPLOAD_RETRY_MAX`
+
+Intentos totales (por defecto `3`) de `mkdir`+`rsync` a Piero antes de darse por vencido y notificar `piero_upload_error`. Pensado para cortes transitorios de red/túnel hacia Piero (ver incidentes del 21 y 24-sep-2026: la conexión se cae a mitad de una subida grande y se reestablece sola segundos después). Como `rsync` corre con `--partial`, cada reintento retoma desde donde quedó en vez de volver a mandar el archivo entero. Si se agotan los intentos, la entrada sigue en `PIERO_PENDING_QUEUE_PATH` y se recupera igual que siempre en el próximo reinicio del servicio.
+
+`PIERO_UPLOAD_RETRY_DELAY_SECONDS`
+
+Espera base (en segundos, por defecto `15`) entre reintentos de subida a Piero. El backoff es exponencial (`delay × 2^(intento-1)`): con los valores por defecto, 15s, 30s, ... antes de cada nuevo intento.
+
 Si un directo de VK queda grabado en varias partes por un corte de streamlink/CDN, [vk-vod-manual.py](vk-vod-manual.py) borra los artefactos de las partes malas y descarga el VOD completo directo desde VK como reemplazo (ver `TELEGRAM_NOTIFY_VK_MULTIPART` más abajo y el incidente del 17-sep-2026 en `docs/vk-multiplatform-recording-plan.md`).
 
 `PIERO_PENDING_QUEUE_PATH`

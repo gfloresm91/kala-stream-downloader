@@ -1520,11 +1520,15 @@ class PieroUploadTests(unittest.TestCase):
 
             with patch.object(
                 downloader.subprocess, "run", side_effect=fake_run
-            ), patch.object(recorder, "notify_template") as notify_template:
+            ), patch.object(
+                recorder, "notify_template"
+            ) as notify_template, patch.object(downloader.time, "sleep") as sleep:
                 recorder.run_piero_upload(artifact, "20260902", "Mi Titulo")
 
         notify_template.assert_called_once()
         self.assertEqual(notify_template.call_args.args[0], "piero_upload_error")
+        # Reintenta con backoff (default 3 intentos) antes de rendirse:
+        self.assertEqual(sleep.call_count, 2)
 
     def test_missing_artifact_notifies_error(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -1574,6 +1578,158 @@ class PieroUploadTests(unittest.TestCase):
 
         self.assertEqual(twitch_name, "20260902_Mismo Titulo (1).mp4")
         self.assertEqual(vk_name, "20260902_Mismo Titulo (1)_vk.mp4")
+
+
+class PieroUploadRetryTests(unittest.TestCase):
+    """25-sep-2026: reintentos con backoff para el rsync a Piero — ver
+    incidentes del 21 y 24-sep-2026 ("Connection ... closed by remote host"
+    a mitad de una subida, por el tunel de Cloudflare reconectando)."""
+
+    def test_succeeds_after_one_transient_failure(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-manifest-path",
+                str(Path(temp_dir) / "manifest.json"),
+                "--piero-upload-log-path",
+                str(Path(temp_dir) / "piero.log"),
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            artifact = Path(temp_dir) / "artifact.mp4"
+            artifact.write_bytes(b"data")
+
+            rsync_calls = {"n": 0}
+
+            def fake_run(cmd, check=True):
+                if cmd[0] == "rsync":
+                    rsync_calls["n"] += 1
+                    if rsync_calls["n"] == 1:
+                        raise downloader.subprocess.CalledProcessError(1, cmd)
+                return None
+
+            with patch.object(
+                downloader.subprocess, "run", side_effect=fake_run
+            ), patch.object(
+                recorder, "notify_template"
+            ) as notify_template, patch.object(downloader.time, "sleep") as sleep:
+                recorder.run_piero_upload(artifact, "20260902", "Mi Titulo")
+
+        self.assertEqual(rsync_calls["n"], 2)
+        sleep.assert_called_once()
+        notify_template.assert_called_once()
+        self.assertEqual(notify_template.call_args.args[0], "piero_upload_done")
+
+    def test_backoff_is_exponential(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-manifest-path",
+                str(Path(temp_dir) / "manifest.json"),
+                "--piero-upload-log-path",
+                str(Path(temp_dir) / "piero.log"),
+                "--piero-upload-retry-max",
+                "4",
+                "--piero-upload-retry-delay-seconds",
+                "10",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            artifact = Path(temp_dir) / "artifact.mp4"
+            artifact.write_bytes(b"data")
+
+            def fake_run(cmd, check=True):
+                if cmd[0] == "rsync":
+                    raise downloader.subprocess.CalledProcessError(1, cmd)
+                return None
+
+            with patch.object(
+                downloader.subprocess, "run", side_effect=fake_run
+            ), patch.object(recorder, "notify_template"), patch.object(
+                downloader.time, "sleep"
+            ) as sleep:
+                recorder.run_piero_upload(artifact, "20260902", "Mi Titulo")
+
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [10.0, 20.0, 40.0])
+
+    def test_respects_configured_retry_max_of_one(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-manifest-path",
+                str(Path(temp_dir) / "manifest.json"),
+                "--piero-upload-log-path",
+                str(Path(temp_dir) / "piero.log"),
+                "--piero-upload-retry-max",
+                "1",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            artifact = Path(temp_dir) / "artifact.mp4"
+            artifact.write_bytes(b"data")
+
+            def fake_run(cmd, check=True):
+                if cmd[0] == "rsync":
+                    raise downloader.subprocess.CalledProcessError(1, cmd)
+                return None
+
+            with patch.object(
+                downloader.subprocess, "run", side_effect=fake_run
+            ), patch.object(
+                recorder, "notify_template"
+            ) as notify_template, patch.object(downloader.time, "sleep") as sleep:
+                recorder.run_piero_upload(artifact, "20260902", "Mi Titulo")
+
+        sleep.assert_not_called()
+        self.assertEqual(notify_template.call_args.args[0], "piero_upload_error")
+
+    def test_pending_queue_entry_still_survives_once_retries_are_exhausted(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--piero-upload-enabled",
+                "--piero-manifest-path",
+                str(Path(temp_dir) / "manifest.json"),
+                "--piero-pending-queue-path",
+                str(Path(temp_dir) / "pending.json"),
+                "--piero-upload-log-path",
+                str(Path(temp_dir) / "piero.log"),
+                "--piero-upload-retry-max",
+                "1",
+                "--no-telegram-notify-post-tasks",
+                "--no-telegram-notify-errors",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.ensure_directories()
+            recorded_file = recorder.recorded_root / "20260902_clip.mp4"
+            recorded_file.write_bytes(b"raw")
+
+            with patch.object(
+                recorder, "run_ffmpeg_fix", side_effect=lambda i, o: o.write_bytes(b"fixed")
+            ), patch.object(recorder, "archive_processed_file"), patch.object(
+                recorder, "start_post_stream_tasks"
+            ), patch.object(
+                downloader.subprocess,
+                "run",
+                side_effect=downloader.subprocess.CalledProcessError(255, "ssh"),
+            ), patch.object(
+                downloader.threading, "Thread", _SyncThread
+            ), patch.object(downloader.time, "sleep") as sleep:
+                recorder._process_recording(
+                    recorded_file=recorded_file,
+                    live_info={"game_name": "Juego"},
+                    stream_title="Titulo",
+                    game_name="Juego",
+                    present_date="20260902",
+                    present_datetime="20260902_12h00m00s",
+                    stream_started_at=None,
+                    stream_finished_at=downloader.datetime.now(downloader.timezone.utc),
+                )
+
+            pending = json.loads(cfg.piero_pending_queue_path.read_text(encoding="utf-8"))
+
+        sleep.assert_not_called()
+        self.assertEqual(len(pending), 1)
 
 
 class PieroUploadIntegrationTests(unittest.TestCase):
@@ -1727,7 +1883,7 @@ class PieroUploadIntegrationTests(unittest.TestCase):
                 side_effect=downloader.subprocess.CalledProcessError(255, "ssh"),
             ), patch.object(
                 downloader.threading, "Thread", _SyncThread
-            ):
+            ), patch.object(downloader.time, "sleep"):
                 recorder._process_recording(
                     recorded_file=recorded_file,
                     live_info={"game_name": "Juego"},

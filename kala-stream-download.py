@@ -413,6 +413,8 @@ class Config:
     piero_manifest_path: Path
     piero_pending_queue_path: Path
     piero_part_continuation_minutes: float
+    piero_upload_retry_max: int
+    piero_upload_retry_delay_seconds: float
     piero_public_base_url: str
     archive_public_url: str
     make_stream_folder: bool
@@ -1717,6 +1719,65 @@ class TwitchRecorder:
                 errors_only=True,
             )
 
+    def _rsync_to_piero_with_retry(
+        self,
+        artifact_path: Path,
+        remote_dir: str,
+        display_name: str,
+        logger: logging.Logger,
+    ) -> None:
+        """mkdir + rsync a Piero, con reintentos y backoff exponencial.
+
+        `rsync --partial` deja lo ya transferido en el destino (o en
+        `.rsync-partial`), así que un reintento retoma donde quedó en vez de
+        volver a mandar todo — barato incluso para archivos grandes. Pensado
+        para cortes transitorios del túnel/red hacia Piero (ver incidente del
+        21 y 24-sep-2026: "Connection ... closed by remote host" / "Broken
+        pipe" en medio de una subida, con el túnel reconectando solo segundos
+        después).
+        """
+        attempts = max(1, self.cfg.piero_upload_retry_max)
+        last_exc: Optional[subprocess.CalledProcessError] = None
+
+        for attempt in range(1, attempts + 1):
+            try:
+                subprocess.run(
+                    [
+                        "ssh",
+                        self.cfg.piero_ssh_alias,
+                        f"mkdir -p {shlex.quote(remote_dir)}",
+                    ],
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        "rsync",
+                        "-avh",
+                        "--partial",
+                        "--partial-dir=.rsync-partial",
+                        str(artifact_path),
+                        f"{self.cfg.piero_ssh_alias}:{remote_dir}/{display_name}",
+                    ],
+                    check=True,
+                )
+                return
+            except subprocess.CalledProcessError as exc:
+                last_exc = exc
+                if attempt >= attempts:
+                    break
+                delay = self.cfg.piero_upload_retry_delay_seconds * (2 ** (attempt - 1))
+                logger.warning(
+                    "Intento %s/%s de subida a Piero falló (%s). Reintentando en %.0fs...",
+                    attempt,
+                    attempts,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+
+        assert last_exc is not None
+        raise last_exc
+
     def _upload_to_piero(
         self,
         artifact_path: Path,
@@ -1741,25 +1802,7 @@ class TwitchRecorder:
             "Subiendo %s -> %s:%s", artifact_path, self.cfg.piero_ssh_alias, remote_target
         )
 
-        subprocess.run(
-            [
-                "ssh",
-                self.cfg.piero_ssh_alias,
-                f"mkdir -p {shlex.quote(remote_dir)}",
-            ],
-            check=True,
-        )
-        subprocess.run(
-            [
-                "rsync",
-                "-avh",
-                "--partial",
-                "--partial-dir=.rsync-partial",
-                str(artifact_path),
-                f"{self.cfg.piero_ssh_alias}:{remote_dir}/{display_name}",
-            ],
-            check=True,
-        )
+        self._rsync_to_piero_with_retry(artifact_path, remote_dir, display_name, logger)
         logger.info("Subida completa: %s", remote_target)
 
         poster_cmd = (
@@ -2355,6 +2398,21 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--piero-upload-retry-max",
+        type=int,
+        default=env_int("PIERO_UPLOAD_RETRY_MAX", 3),
+        help=(
+            "Intentos totales de mkdir+rsync a Piero antes de darse por vencido "
+            "(rsync --partial retoma donde quedo, no vuelve a mandar todo)."
+        ),
+    )
+    parser.add_argument(
+        "--piero-upload-retry-delay-seconds",
+        type=float,
+        default=env_float("PIERO_UPLOAD_RETRY_DELAY_SECONDS", 15.0),
+        help="Espera base entre reintentos de subida a Piero (backoff exponencial).",
+    )
+    parser.add_argument(
         "--piero-public-base-url",
         default=os.getenv("PIERO_PUBLIC_BASE_URL", "https://drive.kala-vods.com"),
         help="Base pública para armar el link directo al archivo subido a Piero.",
@@ -2590,6 +2648,8 @@ def build_config(args: argparse.Namespace) -> Config:
         piero_manifest_path=resolve_project_path(args.piero_manifest_path),
         piero_pending_queue_path=resolve_project_path(args.piero_pending_queue_path),
         piero_part_continuation_minutes=args.piero_part_continuation_minutes,
+        piero_upload_retry_max=args.piero_upload_retry_max,
+        piero_upload_retry_delay_seconds=args.piero_upload_retry_delay_seconds,
         piero_public_base_url=args.piero_public_base_url.rstrip("/"),
         archive_public_url=args.archive_public_url,
         make_stream_folder=args.make_stream_folder,

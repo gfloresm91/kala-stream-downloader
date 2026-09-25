@@ -699,6 +699,18 @@ Mismo mecanismo espejado en `kala-bot`: `TelegramClient.sendMessage(text, { audi
 
 Tests: 93 → 100 casos en `test_vk_support.py` (nueva clase `TelegramAudienceRoutingTests`, 7 casos: ruteo público/técnico con y sin topic técnico configurado, default de `notify()`, `archive_copied` con su flag propio, y que `piero_upload_done` sea público). 115 → 122 en total.
 
+**Bug encontrado en el camino, no relacionado**: el bug de deploy quedó al aire un rato — `notifyLive` de `kala-bot` empezó a fallar en producción con `"Bad Request: message thread not found"` porque `TELEGRAM_THREAD_ID` en el `.env` del server tenía un ID viejo (`9011`) que ya no correspondía a ningún topic real, mientras `TELEGRAM_TECH_THREAD_ID` sí apuntaba bien al topic correcto (`7761`, el antiguo "notificaciones" renombrado a "spam tech"). Se diagnosticó por `ssh` comparando valores sin imprimirlos (booleanos: coincide/no coincide) y confirmando con `journalctl -u kala-bot.service` el error completo. Corregido a mano (`TELEGRAM_THREAD_ID=9009`, el topic nuevo de "notificaciones") en ambos `.env` — no requirió cambio de código, solo config.
+
+## Reintentos con backoff para la subida a Piero (25-sep-2026)
+
+Dos incidentes reales en 3 días (21 y 24-sep-2026): el `rsync` a Piero se cortaba a mitad de una subida grande con `"Connection ... closed by remote host"` / `rsync: [sender] write error: Broken pipe (32)` / exit 255. Diagnosticado con `ssh piero` directo: 54 días de uptime (no fue un reinicio), sin `ClientAliveInterval` configurado (no es un timeout intencional de sshd), pero el log de sshd mostraba sesiones abriéndose/cerrándose muy rápido — consistente con el túnel de Cloudflare (decisión del dueño del server Piero) reconectando. Fuera del alcance de este repo arreglar la infraestructura de Piero; sí tiene sentido hacer la subida resiliente a estos cortes transitorios.
+
+**Antes**: un fallo de `rsync` requería que Gabriel reiniciara el servicio a mano para que `recover_pending_piero_uploads()` (la recuperación pensada para crashes del proceso) lo reintentara.
+
+**Ahora**: `_upload_to_piero()` delega el `mkdir`+`rsync` a `_rsync_to_piero_with_retry()`, que reintenta en el mismo proceso con backoff exponencial (`PIERO_UPLOAD_RETRY_DELAY_SECONDS × 2^(intento-1)`, default `15s` → 15s, 30s..., hasta `PIERO_UPLOAD_RETRY_MAX` intentos, default `3`) antes de propagar el error. Como `rsync` ya corre con `--partial`, cada reintento retoma la transferencia donde quedó en vez de reenviar el archivo entero — barato incluso para archivos de varios GB. Si se agotan los intentos, el comportamiento de siempre sigue intacto: se notifica `piero_upload_error` y la entrada queda en `piero-pending-uploads.json` para recuperarse en el próximo reinicio — el reintento en caliente es una capa extra, no un reemplazo de esa red de seguridad.
+
+Tests: 100 → 104 en `test_vk_support.py` (nueva clase `PieroUploadRetryTests`: éxito tras un fallo transitorio, backoff exponencial exacto, respeta `--piero-upload-retry-max`, y la cola de pendientes sigue funcionando una vez agotados los reintentos). 122 → 126 en total. Gotcha real encontrado al escribirlos: los tests existentes que simulaban un fallo de `rsync` sin mockear `time.sleep` pasaron a tardar ~45s cada uno (reintentos reales) — hubo que agregarles `patch.object(downloader.time, "sleep")`.
+
 ## Estrategia de commit sugerida
 
 Primero revisar que no haya cambios ajenos. Para el soporte VK:
