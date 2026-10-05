@@ -711,6 +711,20 @@ Dos incidentes reales en 3 días (21 y 24-sep-2026): el `rsync` a Piero se corta
 
 Tests: 100 → 104 en `test_vk_support.py` (nueva clase `PieroUploadRetryTests`: éxito tras un fallo transitorio, backoff exponencial exacto, respeta `--piero-upload-retry-max`, y la cola de pendientes sigue funcionando una vez agotados los reintentos). 122 → 126 en total. Gotcha real encontrado al escribirlos: los tests existentes que simulaban un fallo de `rsync` sin mockear `time.sleep` pasaron a tardar ~45s cada uno (reintentos reales) — hubo que agregarles `patch.object(downloader.time, "sleep")`.
 
+## El aviso de multi-parte nunca llegaba: `VK_NOTIFICATIONS_ENABLED` lo silenciaba (5-oct-2026)
+
+Incidente real: VK se cortó en 2 partes el 5-oct-2026 (y antes, el 19, 20, 21, 23, 24 y 30-sep — una racha de cortes sin que Gabriel se enterara de ninguno por Telegram). La numeración y la herencia del título de Twitch funcionaron perfecto en los 8 casos (confirmado en Piero: partes bien numeradas, título correcto) — el problema era que **`multipart_detected` nunca se mandaba**.
+
+**Causa raíz**: `VkRecorder.__init__` arma `vk_cfg` con `telegram_notifications_enabled = cfg.telegram_notifications_enabled AND cfg.vk_notifications_enabled`. Con `VK_NOTIFICATIONS_ENABLED=false` en producción (flag viejo, de antes de esta feature, pensado para no duplicar el "VK está en vivo" ya cubierto por Twitch), `TelegramNotifier(vk_cfg).enabled` quedaba en `False` para **toda** notificación de VK — incluida `multipart_detected`, que sí requiere acción manual y no es ruido rutinario. Sin error, sin log: `notify()` simplemente no mandaba nada.
+
+**Decisión con Gabriel**: en vez de prender `VK_NOTIFICATIONS_ENABLED` entero (lo que también destaparía `piero_upload_done`/`archive_copied` —ambos "públicos"— una vez por cada parte mala, ruido real en noches de varios cortes) o ensanchar la regla a "toda notificación técnica ignora el flag" (hubiera destapado errores VK y `post_tasks` también, que Gabriel no pidió), se acotó el bypass a una sola notificación: solo `multipart_detected` ignora `VK_NOTIFICATIONS_ENABLED`. Todo lo demás de VK sigue exactamente igual de apagado que antes.
+
+**Implementación**: `VkRecorder.__init__` guarda `self._multipart_alert_notifier = TelegramNotifier(cfg)` — usando el `cfg` ORIGINAL, antes del `replace()` que reduce `telegram_notifications_enabled`. `notify()`/`notify_template()` ganaron un parámetro opcional `notifier` (si no se pasa, usan `self.notifier` como siempre); `_notify_if_multipart_session_ended()` pasa `notifier=self._multipart_alert_notifier`. Sigue respetando `TELEGRAM_NOTIFICATIONS_ENABLED` (el interruptor general) y `TELEGRAM_NOTIFY_VK_MULTIPART` — solo ignora específicamente `VK_NOTIFICATIONS_ENABLED`.
+
+**Recuperación de esa noche**: limpiado con `vk-vod-manual.py cleanup` + `fetch` (procesos activos revisados primero — el único HandBrakeCLI corriendo era el de Twitch, sin sufijo `_vk`, no se tocó) usando el VOD real que Gabriel pasó. Quedó pendiente limpiar el corte de 5 partes del 30-sep-2026, todavía sin tocar al momento de escribir esto.
+
+Tests: 126 → 128 en `test_vk_support.py` (2 casos nuevos en `TelegramAudienceRoutingTests`: `recorder.notifier.enabled` sigue en `False` pero `recorder._multipart_alert_notifier.enabled` da `True` con `VK_NOTIFICATIONS_ENABLED=false`; y un envío real end-to-end — `requests.post` sí se llama — pese a ese flag apagado).
+
 ## Estrategia de commit sugerida
 
 Primero revisar que no haya cambios ajenos. Para el soporte VK:

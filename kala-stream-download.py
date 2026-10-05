@@ -619,11 +619,16 @@ class TwitchRecorder:
             raise ValueError(f"Timezone inválida: {self.cfg.timezone_name}") from exc
 
     def notify(
-        self, message: str, *, errors_only: bool = False, audience: str = "technical"
+        self,
+        message: str,
+        *,
+        errors_only: bool = False,
+        audience: str = "technical",
+        notifier: Optional["TelegramNotifier"] = None,
     ) -> None:
         if errors_only and not self.cfg.telegram_notify_errors:
             return
-        self.notifier.send(message, audience=audience)
+        (notifier or self.notifier).send(message, audience=audience)
 
     def notify_template(
         self,
@@ -631,12 +636,13 @@ class TwitchRecorder:
         *,
         errors_only: bool = False,
         audience: str = "technical",
+        notifier: Optional["TelegramNotifier"] = None,
         **values: object,
     ) -> None:
         message = self.template_renderer.render(
             template_name, platform=self.platform, **values
         )
-        self.notify(message, errors_only=errors_only, audience=audience)
+        self.notify(message, errors_only=errors_only, audience=audience, notifier=notifier)
 
     def log_telegram_templates_path(self) -> None:
         if not self.cfg.telegram_templates_path:
@@ -1674,6 +1680,7 @@ class TwitchRecorder:
             parts_count=part_count,
             cleanup_command=cleanup_command,
             fetch_command=fetch_command,
+            notifier=self._multipart_alert_notifier,
         )
 
     def upload_to_piero(
@@ -2013,6 +2020,14 @@ class VkRecorder(TwitchRecorder):
         # Se asigna desde main() una vez que existe la instancia de Twitch,
         # para poder tomar su título en curso al nombrar las salidas de VK.
         self.twitch_recorder: Optional["TwitchRecorder"] = None
+        # El aviso de multi-parte usa este notifier aparte (basado en el cfg
+        # ORIGINAL, sin el AND con vk_notifications_enabled) para que llegue
+        # igual aunque VK_NOTIFICATIONS_ENABLED=false silencie el resto de
+        # notificaciones de VK (en vivo, errores, piero_upload_done, etc.).
+        # Decisión del 5-oct-2026: ese flag existe para no duplicar avisos
+        # rutinarios, pero el aviso de multi-parte requiere acción manual,
+        # no es ruido rutinario.
+        self._multipart_alert_notifier = TelegramNotifier(cfg)
 
     def run(self) -> None:
         self.validate_config()

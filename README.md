@@ -512,6 +512,8 @@ Notifica cuando una subida a Piero termina correctamente (`piero_upload_done`). 
 
 Solo VK: notifica cuando un directo quedó grabado en más de una parte (probable corte de streamlink/CDN) y no llegó una parte más dentro de la ventana de continuación (`PIERO_PART_CONTINUATION_MINUTES`). El mensaje trae los comandos de [vk-vod-manual.py](vk-vod-manual.py) ya armados con los nombres de todas las partes — solo falta pegar la URL del VOD de VK. Requiere `PIERO_UPLOAD_ENABLED=true` (si no hay nada en Piero, no hay nada que limpiar). Va al topic **técnico** (trae comandos de terminal, no tiene sentido para la audiencia). Por defecto `true`.
 
+**Ignora `VK_NOTIFICATIONS_ENABLED`** (decisión del 5-oct-2026): ese flag apaga el resto de notificaciones de VK (en vivo, errores, `piero_upload_done`, etc.) para no duplicar avisos rutinarios con Twitch, pero este aviso específico requiere acción manual tuya — no es ruido rutinario, así que llega igual aunque `VK_NOTIFICATIONS_ENABLED=false`. Sigue respetando `TELEGRAM_NOTIFICATIONS_ENABLED` (el interruptor general) y su propio flag.
+
 `TELEGRAM_TEMPLATES_PATH`
 
 Carpeta con archivos `.txt` para personalizar los textos enviados a Telegram. Por defecto usa `telegram_templates/` dentro de la carpeta del proyecto.

@@ -2520,6 +2520,58 @@ class TelegramAudienceRoutingTests(unittest.TestCase):
             *extra_args,
         )
 
+    def test_multipart_alert_notifier_ignores_vk_notifications_disabled(self) -> None:
+        # 5-oct-2026: VK_NOTIFICATIONS_ENABLED=false en produccion silenciaba
+        # tambien el aviso de multi-parte (nadie se entero de varios cortes
+        # reales). El aviso ahora usa un notifier aparte, basado en el cfg
+        # ORIGINAL (sin el AND con vk_notifications_enabled), para que llegue
+        # igual aunque el resto de notificaciones VK siga apagado.
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_notifier_cfg(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--no-vk-notifications-enabled",
+            )
+            recorder = downloader.VkRecorder(cfg)
+
+        self.assertFalse(recorder.notifier.enabled)
+        self.assertTrue(recorder._multipart_alert_notifier.enabled)
+
+    def test_multipart_alert_is_actually_sent_despite_vk_notifications_disabled(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_notifier_cfg(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--no-vk-notifications-enabled",
+                "--piero-upload-enabled",
+                "--piero-manifest-path",
+                str(Path(temp_dir) / "manifest.json"),
+            )
+            recorder = downloader.VkRecorder(cfg)
+            recorder._last_recorded_session = {
+                "title": "Titulo",
+                "date_prefix": "20261005",
+                "ended_at": downloader.datetime.now(downloader.timezone.utc),
+                "part_count": 2,
+            }
+            session = recorder._last_recorded_session
+
+            with patch.object(downloader.requests, "post") as post:
+                recorder._notify_if_multipart_session_ended(
+                    date_prefix=session["date_prefix"],
+                    title=session["title"],
+                    part_count=session["part_count"],
+                    ended_at=session["ended_at"],
+                )
+
+        post.assert_called_once()
+
     def test_public_audience_always_uses_the_main_thread(self) -> None:
         cfg = self.build_notifier_cfg(
             "/tmp", "--telegram-tech-message-thread-id", "20"
