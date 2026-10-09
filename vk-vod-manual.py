@@ -4,9 +4,9 @@
 streamlink/CDN, o cortes del propio streamer) descargando el VOD completo
 directamente desde VK.
 
-Uso:
-    python3 vk-vod-manual.py fetch <url-del-vod> "<nombre-final-sin-.mp4>"
-    python3 vk-vod-manual.py cleanup "<nombre1>" ["<nombre2>" ...]
+Uso (con el Python del venv del proyecto, no el del sistema):
+    .venv/bin/python3 vk-vod-manual.py fetch <url-del-vod> "<nombre-final-sin-.mp4>"
+    .venv/bin/python3 vk-vod-manual.py cleanup "<nombre1>" ["<nombre2>" ...]
 
 El "nombre final" sigue la misma convención que usa kala-stream-download.py
 para Piero/OneDrive: `YYYYMMDD_Titulo (N)_vk` (sin extensión). De ahí se
@@ -32,7 +32,16 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ModuleNotFoundError:
+    _venv_python = Path(__file__).resolve().parent / ".venv" / "bin" / "python3"
+    sys.stderr.write(
+        "Error: falta 'python-dotenv' en este interprete de Python.\n"
+        "Este script necesita el venv del proyecto, no el 'python3' del sistema. Usa:\n\n"
+        f"    {_venv_python} {' '.join(sys.argv)}\n"
+    )
+    sys.exit(1)
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
