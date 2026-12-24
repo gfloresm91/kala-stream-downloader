@@ -1018,13 +1018,18 @@ class TwitchRecorder:
         if self.cfg.piero_upload_enabled or self.cfg.clean_artifact_names:
             clean_name = self.build_piero_display_name(numbering_date, piero_stream_title)
 
-        part_count = (previous_session["part_count"] + 1) if is_continuation else 1
+        # Nombres realmente reservados, no un conteo: si el mismo título vuelve
+        # el mismo día fuera de la ventana de continuación, la sesión nueva
+        # arranca en (7), no en (1). Ver incidente del 13-dic-2026.
+        part_names = list(previous_session["part_names"]) if is_continuation else []
+        if clean_name:
+            part_names.append(clean_name.removesuffix(".mp4"))
 
         self._last_recorded_session = {
             "title": piero_stream_title,
             "date_prefix": numbering_date,
             "ended_at": stream_finished_at,
-            "part_count": part_count,
+            "part_names": part_names,
         }
 
         # Aviso de "posible corte, no directo multi-parte real": se agenda un
@@ -1037,7 +1042,7 @@ class TwitchRecorder:
             self._schedule_multipart_check(
                 date_prefix=numbering_date,
                 title=piero_stream_title,
-                part_count=part_count,
+                part_names=part_names,
                 ended_at=stream_finished_at,
             )
 
@@ -1630,7 +1635,7 @@ class TwitchRecorder:
         return piero_display_name(present_date, stream_title, self.platform, part_number)
 
     def _schedule_multipart_check(
-        self, *, date_prefix: str, title: str, part_count: int, ended_at: datetime
+        self, *, date_prefix: str, title: str, part_names: list[str], ended_at: datetime
     ) -> None:
         delay_seconds = self.cfg.piero_part_continuation_minutes * 60 + 5
         timer = threading.Timer(
@@ -1639,7 +1644,7 @@ class TwitchRecorder:
             kwargs={
                 "date_prefix": date_prefix,
                 "title": title,
-                "part_count": part_count,
+                "part_names": part_names,
                 "ended_at": ended_at,
             },
         )
@@ -1647,7 +1652,7 @@ class TwitchRecorder:
         timer.start()
 
     def _notify_if_multipart_session_ended(
-        self, *, date_prefix: str, title: str, part_count: int, ended_at: datetime
+        self, *, date_prefix: str, title: str, part_names: list[str], ended_at: datetime
     ) -> None:
         current = self._last_recorded_session
         if (
@@ -1661,23 +1666,24 @@ class TwitchRecorder:
             # avisar acá — lo hará el chequeo agendado por esa parte nueva.
             return
 
-        if part_count <= 1:
+        if len(part_names) <= 1:
             return
 
-        cleanup_args = " \\\n".join(
-            f'  "{piero_display_name(date_prefix, title, self.platform, n).removesuffix(".mp4")}"'
-            for n in range(1, part_count + 1)
-        )
-        cleanup_command = f"python3 vk-vod-manual.py cleanup \\\n{cleanup_args}"
+        # shlex.quote (comillas simples) y no comillas dobles: en zsh, un título
+        # con "!" dentro de comillas dobles dispara la expansión de historial.
+        cleanup_args = " \\\n".join(f"  {shlex.quote(name)}" for name in part_names)
+        cleanup_command = f".venv/bin/python3 vk-vod-manual.py cleanup \\\n{cleanup_args}"
 
-        fetch_name = piero_display_name(date_prefix, title, self.platform, 1).removesuffix(".mp4")
-        fetch_command = f'python3 vk-vod-manual.py fetch <PEGAR-LINK-DEL-VOD-AQUI> "{fetch_name}"'
+        fetch_command = (
+            ".venv/bin/python3 vk-vod-manual.py fetch '<PEGAR-LINK-DEL-VOD-AQUI>' "
+            f"{shlex.quote(part_names[0])}"
+        )
 
         self.notify_template(
             "multipart_detected",
             channel=self.cfg.username,
             stream_title=title,
-            parts_count=part_count,
+            parts_count=len(part_names),
             cleanup_command=cleanup_command,
             fetch_command=fetch_command,
             notifier=self._multipart_alert_notifier,

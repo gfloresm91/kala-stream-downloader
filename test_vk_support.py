@@ -2403,11 +2403,45 @@ class PartContinuationAndTitleBorrowingTests(unittest.TestCase):
             date_prefix, "redbreake test", "vk", 2
         ).removesuffix(".mp4")
         self.assertIn(
-            f'python3 vk-vod-manual.py fetch <PEGAR-LINK-DEL-VOD-AQUI> "{part_one}"',
+            f".venv/bin/python3 vk-vod-manual.py fetch '<PEGAR-LINK-DEL-VOD-AQUI>' '{part_one}'",
             kwargs["fetch_command"],
+        )
+        self.assertTrue(
+            kwargs["cleanup_command"].startswith(".venv/bin/python3 vk-vod-manual.py cleanup ")
         )
         self.assertIn(part_one, kwargs["cleanup_command"])
         self.assertIn(part_two, kwargs["cleanup_command"])
+
+    def test_second_session_same_title_lists_its_own_part_numbers(self) -> None:
+        """13-dic-2026: tras un hueco mayor a la ventana de continuación, el
+        aviso listaba (1)-(4) cuando las partes reales eran (7)-(10)."""
+        with TemporaryDirectory() as temp_dir:
+            timers: list = []
+            recorder = self.run_two_parts(temp_dir, timers)
+            recorder._last_recorded_session["ended_at"] -= downloader.timedelta(
+                minutes=recorder.cfg.piero_part_continuation_minutes + 5
+            )
+
+            with patch.object(
+                recorder,
+                "run_streamlink_live",
+                side_effect=lambda output_file: output_file.write_bytes(b"data") and 0,
+            ), patch.object(recorder, "start_recording_processing"), patch.object(
+                downloader.threading, "Timer", self._capturing_timer_factory(timers)
+            ):
+                recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+                recorder.handle_live_stream({"title": "redbreake test", "game_name": "Otro"})
+
+            with patch.object(recorder, "notify_template") as notify_template:
+                timers[-1].function(*timers[-1].args, **timers[-1].kwargs)
+
+        kwargs = notify_template.call_args.kwargs
+        self.assertEqual(kwargs["parts_count"], 2)
+        for number in (1, 2):
+            self.assertNotIn(f"({number})_vk", kwargs["cleanup_command"])
+        for number in (3, 4):
+            self.assertIn(f"({number})_vk", kwargs["cleanup_command"])
+        self.assertIn("(3)_vk", kwargs["fetch_command"])
 
     def test_stale_check_from_an_earlier_part_does_not_notify_once_superseded(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -2558,7 +2592,7 @@ class TelegramAudienceRoutingTests(unittest.TestCase):
                 "title": "Titulo",
                 "date_prefix": "20261005",
                 "ended_at": downloader.datetime.now(downloader.timezone.utc),
-                "part_count": 2,
+                "part_names": ["20261005_Titulo (1)_vk", "20261005_Titulo (2)_vk"],
             }
             session = recorder._last_recorded_session
 
@@ -2566,7 +2600,7 @@ class TelegramAudienceRoutingTests(unittest.TestCase):
                 recorder._notify_if_multipart_session_ended(
                     date_prefix=session["date_prefix"],
                     title=session["title"],
-                    part_count=session["part_count"],
+                    part_names=session["part_names"],
                     ended_at=session["ended_at"],
                 )
 

@@ -725,6 +725,13 @@ Incidente real: VK se cortó en 2 partes el 5-oct-2026 (y antes, el 19, 20, 21, 
 
 Tests: 126 → 128 en `test_vk_support.py` (2 casos nuevos en `TelegramAudienceRoutingTests`: `recorder.notifier.enabled` sigue en `False` pero `recorder._multipart_alert_notifier.enabled` da `True` con `VK_NOTIFICATIONS_ENABLED=false`; y un envío real end-to-end — `requests.post` sí se llama — pese a ese flag apagado).
 
+## El aviso de multi-parte traía comandos incorrectos (13-dic-2026)
+
+"redbreake test" se grabó en 10 partes, en dos sesiones separadas por ~15 min (más que la ventana de continuación). Llegaron dos avisos, con dos errores:
+
+1. **Partes equivocadas**: el segundo listaba `(1)`-`(4)`, pero las reales eran `(7)`-`(10)`. Los nombres se rearmaban desde un conteo por sesión, mientras que el manifiesto sigue numerando por fecha+título. Ejecutarlo habría borrado partes de la primera sesión. Ahora `_last_recorded_session` guarda `part_names`, los nombres realmente reservados, y `fetch` sugiere el primero de esa sesión.
+2. **Python equivocado**: decía `python3` (el del sistema, sin `python-dotenv`). Ahora usa `.venv/bin/python3`, relativo a la raíz del repo. Los nombres van con `shlex.quote`, porque en zsh un `!` entre comillas dobles dispara la expansión de historial.
+
 ## Estrategia de commit sugerida
 
 Primero revisar que no haya cambios ajenos. Para el soporte VK:
