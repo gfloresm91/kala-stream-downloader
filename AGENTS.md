@@ -20,6 +20,8 @@ No es una librería ni un producto para terceros — es infraestructura personal
 | `test_vk_vod_manual.py` | Suite de tests de `vk-vod-manual.py` (mismo criterio: sin red/SSH real). |
 | `telegram_templates/*.txt` | Textos de notificaciones, editables sin tocar código. Ver sección de templates más abajo. |
 | `docs/vk-multiplatform-recording-plan.md` | Bitácora viva de la feature VK+Piero: decisiones, riesgos, etapas, evidencia de tests. Actualízalo cuando cierres una etapa o tomes una decisión de diseño no obvia. |
+| `docs/designs/` | Diseños aprobados con EGM, con índice en su `README.md`. Ver sección EGM. |
+| `.claude/settings.json` | Declara el plugin EGM para Claude Code. |
 | `.env` / `.env_example` | Config real (con secretos, nunca se versiona) / plantilla pública. |
 | `Fast 1080p60.json` | Preset de HandBrake usado para compresión. |
 
@@ -56,7 +58,7 @@ python3 -m py_compile kala-stream-download.py cleanup-recorded.py vk-vod-manual.
 python3 -m unittest -v test_vk_support.py test_vk_vod_manual.py
 ```
 
-128 tests al momento de escribir esto (106 del downloader + 22 de `vk-vod-manual.py`), cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
+129 tests al momento de escribir esto (107 del downloader + 22 de `vk-vod-manual.py`), cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
 
 **Gotcha de test nuevo (25-sep-2026)**: si simulas un fallo de `subprocess.run` para el rsync a Piero, la subida ahora reintenta con `time.sleep()` real de por medio (backoff exponencial) — sin `patch.object(downloader.time, "sleep")` el test sigue pasando pero tarda ~45s de más por caso. Revisa `PieroUploadRetryTests` como referencia.
 
@@ -151,6 +153,39 @@ Cada evento tiene un `.txt` genérico (ej. `live.txt`) compartido por Twitch y V
 4. **Fallos de un paso no deben destruir el original**: compresión, archivado y subida a Piero solo *copian* — nunca mueven ni borran el `recorded_file`/`processed_file` salvo éxito explícito en modo `move`. Un fallo de portada en Piero no es un fallo de subida.
 5. **Todo feature nuevo, opt-in con default = comportamiento anterior.**
 6. **JSON compartido entre procesos (`piero-upload-manifest.json`, `piero-pending-uploads.json`) siempre con `locked_json_file()`** (usa `fcntl.flock`, no solo `threading.Lock`) — el servicio automático y un script manual pueden tocarlo a la vez, como pasó el 13-sep-2026.
+
+## EGM (Elephant-Goldfish Model)
+
+El agente con contexto (elefante) redacta el diseño. Revisores con contexto limpio (goldfish) lo examinan sin conocer la conversación. El usuario decide y aprueba.
+
+**Cuándo usarlo:**
+
+- Correcciones pequeñas, textos de templates y documentación: directo o con `egm-lite`.
+- Cambios en el pipeline de procesamiento (`_process_recording`, compresión, archivado, subida a Piero), detección y reconexión, nombres o numeración de partes, manifiestos JSON compartidos, borrado de archivos, credenciales o LaunchAgent: usar EGM antes de escribir código.
+
+**Cómo invocarlo:**
+
+- Claude Code: `.claude/settings.json` declara el plugin. Usar `/egm:egm` o el skill específico, por ejemplo `/egm:egm-review design_draft.md`.
+- Codex: seleccionar el skill EGM equivalente.
+
+| Etapa | Skill | Resultado |
+|---|---|---|
+| Explorar una idea | `egm-brainstorm` | `concepts_brief.md` |
+| Redactar | `egm-draft` | `design_draft.md` y, al aprobarse, `docs/designs/<tema>.md` |
+| Revisar | `egm-review` | Informes `*_report.md` en la raíz |
+| Resolver hallazgos | `egm-resolve` | Diseño corregido |
+| Contrastar con el código | `egm-drift-report` | `YYYY-MM-DD_DRIFT_REPORT.md` |
+
+Convenciones, iguales a las de `lolweapon-resubidos-web` y `kala-bot`:
+
+- Versionar `docs/designs/`, `design_draft.md`, `discussion_summary.md` y los `DRIFT_REPORT`.
+- No versionar los siete informes intermedios de revisión listados en `.gitignore`.
+- Registrar cada diseño aprobado en `docs/designs/README.md`.
+- No implementar un diseño hasta que el usuario lo apruebe.
+- Una crítica hecha en la misma conversación no cuenta como revisión goldfish.
+- Los diseños e informes nunca incluyen valores de `.env`.
+
+`docs/vk-multiplatform-recording-plan.md` sigue siendo la bitácora de VK y Piero. Las features nuevas van en `docs/designs/`.
 
 ## Git
 
