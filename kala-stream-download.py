@@ -37,6 +37,34 @@ SPANISH_MONTHS = (
 )
 
 
+# El log principal es la salida estándar del LaunchAgent, sin rotación: anotar
+# cada consulta offline llegó a ser el 99,6 % de un log de 130 MB.
+OFFLINE_LOG_INTERVAL_SECONDS = 15 * 60
+MIN_SECRET_LENGTH = 8
+_known_secrets: set[str] = set()
+
+
+def register_secrets(*values: str) -> None:
+    for value in values:
+        # Un valor muy corto taparía texto normal en cualquier mensaje.
+        if value and len(value) >= MIN_SECRET_LENGTH:
+            _known_secrets.update({value, quote(value, safe="")})
+
+
+def redact_secrets(text: str) -> str:
+    for secret in sorted(_known_secrets, key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return text
+
+
+class RedactingFormatter(logging.Formatter):
+    """Oculta secretos en el texto final, traceback incluido: los errores de
+    `requests` llevan la URL completa, y la de Telegram contiene el token."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
+
+
 def dated_archive_subfolder(present_date: str) -> Path:
     """AÑO/MM - MES a partir de un present_date con formato YYYYMMDD.
 
@@ -87,9 +115,8 @@ def _write_locked(handle, data: dict) -> None:
 class PieroUploadManifest:
     """Contador persistente de partes por (fecha, título, plataforma).
 
-    Solo numera hacia adelante: la primera subida de una combinación no
-    lleva sufijo de parte; la segunda en adelante recibe " (N)". No
-    renombra subidas anteriores ya hechas a Piero — ver la sección de
+    Solo numera hacia adelante y siempre numera, incluida la primera parte:
+    " (1)", " (2)"... No renombra subidas anteriores ya hechas a Piero — ver la sección de
     nomenclatura en docs/vk-multiplatform-recording-plan.md.
     """
 
@@ -161,7 +188,7 @@ def get_piero_logger(log_path: Path) -> logging.Logger:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         handler = logging.FileHandler(log_path)
         handler.setFormatter(
-            logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S")
+            RedactingFormatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S")
         )
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
@@ -497,7 +524,7 @@ class TelegramNotifier:
 
         payload = {
             "chat_id": self.cfg.telegram_chat_id,
-            "text": message,
+            "text": redact_secrets(message),
             "disable_web_page_preview": True,
         }
         if thread_id is not None:
@@ -531,6 +558,7 @@ class TwitchRecorder:
         self.piero_pending_queue = PieroPendingUploadQueue(cfg.piero_pending_queue_path)
         self._last_recorded_session: Optional[dict] = None
         self.currently_recording_title: Optional[str] = None
+        self._last_offline_log_at: Optional[float] = None
 
     def run(self) -> None:
         self.validate_config()
@@ -707,7 +735,8 @@ class TwitchRecorder:
     def get_app_oauth_token_for_session(self, session: requests.Session) -> str:
         resp = session.post(
             self.TWITCH_TOKEN_URL,
-            params={
+            # En el cuerpo y no en la URL: los errores HTTP incluyen la URL.
+            data={
                 "client_id": self.cfg.client_id,
                 "client_secret": self.cfg.client_secret,
                 "grant_type": "client_credentials",
@@ -860,6 +889,24 @@ class TwitchRecorder:
 
         return None
 
+    def log_offline(self, channel_label: str) -> None:
+        """Anota el paso a offline y luego un recordatorio cada
+        OFFLINE_LOG_INTERVAL_SECONDS; el resto de consultas va a DEBUG."""
+        now = time.monotonic()
+        due = (
+            self._last_offline_log_at is None
+            or now - self._last_offline_log_at >= OFFLINE_LOG_INTERVAL_SECONDS
+        )
+        if due:
+            self._last_offline_log_at = now
+        logging.log(
+            logging.INFO if due else logging.DEBUG,
+            "[%s] %s está offline. Consultando cada %.1fs",
+            self.now_local().strftime("%H:%M:%S"),
+            channel_label,
+            self.cfg.refresh,
+        )
+
     def loopcheck(self) -> None:
         while True:
             try:
@@ -874,14 +921,11 @@ class TwitchRecorder:
                 continue
 
             if not live_info:
-                logging.info(
-                    "[%s] %s está offline. Reintentando en %.1fs",
-                    self.now_local().strftime("%H:%M:%S"),
-                    self.cfg.username,
-                    self.cfg.refresh,
-                )
+                self.log_offline(self.cfg.username)
                 time.sleep(self.cfg.refresh)
                 continue
+
+            self._last_offline_log_at = None
 
             logging.info(
                 "[%s] %s está EN VIVO - %s",
@@ -1818,9 +1862,11 @@ class TwitchRecorder:
         self._rsync_to_piero_with_retry(artifact_path, remote_dir, display_name, logger)
         logger.info("Subida completa: %s", remote_target)
 
+        # --min-age-seconds 0: el generador rechaza archivos recién modificados
+        # y rsync conserva la fecha original. Acá el rsync ya terminó.
         poster_cmd = (
             f"nice -n 15 ionice -c3 python3 {shlex.quote(self.cfg.piero_poster_script_path)} "
-            f"{shlex.quote(remote_target)} --missing-only"
+            f"{shlex.quote(remote_target)} --missing-only --min-age-seconds 0"
         )
         try:
             subprocess.run(["ssh", self.cfg.piero_ssh_alias, poster_cmd], check=True)
@@ -2134,14 +2180,11 @@ class VkRecorder(TwitchRecorder):
                 continue
 
             if not live_info:
-                logging.info(
-                    "[%s] VK/%s está offline. Reintentando en %.1fs",
-                    self.now_local().strftime("%H:%M:%S"),
-                    self.cfg.username,
-                    self.cfg.refresh,
-                )
+                self.log_offline(f"VK/{self.cfg.username}")
                 time.sleep(self.cfg.refresh)
                 continue
+
+            self._last_offline_log_at = None
 
             logging.info(
                 "[%s] VK/%s está EN VIVO - %s",
@@ -2626,6 +2669,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def build_config(args: argparse.Namespace) -> Config:
+    register_secrets(args.client_secret, args.oauth_private, args.telegram_bot_token)
     vk_channel_name = args.vk_channel_name or channel_name_from_url(args.vk_stream_url)
     return Config(
         client_id=args.client_id,
@@ -2720,10 +2764,13 @@ def build_config(args: argparse.Namespace) -> Config:
 
 
 def configure_logging(level: str) -> None:
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        RedactingFormatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S")
+    )
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s | %(levelname)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
+        handlers=[handler],
     )
 
 

@@ -2,4 +2,4 @@
 
 En unos minutos puedes verlo acá: {archive_public_url}
 
-Archivo: {processed_file_name}
+Archivo: {archive_target_name}

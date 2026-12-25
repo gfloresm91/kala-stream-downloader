@@ -12,7 +12,7 @@ No es una librería ni un producto para terceros — es infraestructura personal
 
 | Archivo | Rol |
 |---|---|
-| `kala-stream-download.py` | Todo el downloader: `TwitchRecorder`, `VkRecorder(TwitchRecorder)`, config, CLI, notificaciones, subida a Piero. Un solo archivo grande, ~2200 líneas. |
+| `kala-stream-download.py` | Todo el downloader: `TwitchRecorder`, `VkRecorder(TwitchRecorder)`, config, CLI, notificaciones, subida a Piero. Un solo archivo grande, ~2900 líneas. |
 | `cleanup-recorded.py` | Borra archivos viejos de `recorded/`/`processed/` (con soporte `--include-vk`). |
 | `upload-lives.sh` | Herramienta **manual** de rsync+portadas a Piero (predecesora de la subida automática integrada). Se mantiene para backfill/reprocesos puntuales. |
 | `vk-vod-manual.py` | Herramienta **manual** para recuperar un directo de VK grabado en varias partes (corte de streamlink/CDN): `cleanup` borra los artefactos de las partes malas (Upload, OneDrive, Piero, portadas, manifiesto) y `fetch <url-del-vod> <nombre>` descarga el VOD completo desde VK y repite el mismo pipeline (faststart, compresión condicional, OneDrive, Piero, portada). Ver incidente del 17-sep-2026 en el doc de VK. |
@@ -37,16 +37,16 @@ main()
 │                                          ├── upload_to_piero()         (opcional, PIERO_UPLOAD_ENABLED)
 │                                          └── start_post_stream_tasks() (chat/VOD, solo Twitch)
 └── thread daemon: VkRecorder.run()          (opcional, VK_ENABLED)
-    mismo loopcheck()/handle_live_stream(), heredado de TwitchRecorder
+    loopcheck() PROPIO; handle_live_stream() y el resto, heredados de TwitchRecorder
 ```
 
-`VkRecorder` hereda casi todo de `TwitchRecorder` y sobreescribe: detección (`streamlink --json` en vez de Twitch API), comando de grabación, rutas (`recorded/vk/<canal>/`), nombres (prefijo `vk_`), y desactiva chat/VOD. Comparte compresión, archivado y subida a Piero con Twitch — si tocas esos métodos, siempre verifica el impacto en ambas plataformas.
+`VkRecorder` hereda casi todo de `TwitchRecorder` y sobreescribe: el ciclo `loopcheck()` (un cambio en el de Twitch no llega a VK: hay que hacerlo en ambos), detección (`streamlink --json` en vez de Twitch API), comando de grabación, rutas (`recorded/vk/<canal>/`), nombres (prefijo `vk_`), y desactiva chat/VOD. Comparte compresión, archivado y subida a Piero con Twitch — si tocas esos métodos, siempre verifica el impacto en ambas plataformas.
 
 ## Config y `.env` — reglas estrictas
 
 - **Nunca imprimas ni pegues el contenido de `.env` en la conversación.** Contiene tokens reales (Twitch, Telegram). Si necesitas verificar algo, lee el archivo con la herramienta de lectura para tu propio análisis, pero no lo repitas al usuario salvo que pregunte por una variable puntual no sensible.
 - **Nunca edites `.env` sin que el usuario lo pida explícitamente.** Sí puedes (y debes) decirle exactamente qué variables cambiar.
-- Todo feature nuevo se agrega **opt-in con default que preserva el comportamiento anterior** (`_ENABLED=false`, umbral en `0` = desactivado, etc.). No hay excepciones a esto — es el patrón usado en cada feature de este repo (VK, agrupado por fecha, umbral de compresión, subida a Piero).
+- Todo feature nuevo se agrega **opt-in con default que preserva el comportamiento anterior** (`_ENABLED=false`, umbral en `0` = desactivado, etc.). Es el patrón de cada feature de este repo (VK, agrupado por fecha, umbral de compresión, subida a Piero). Las únicas excepciones son tres ajustes que ya vienen activos y están registrados en la bitácora de VK: `PIERO_PART_CONTINUATION_MINUTES=10`, `PIERO_UPLOAD_RETRY_MAX=3` y `TELEGRAM_NOTIFY_VK_MULTIPART=true`. Una excepción nueva requiere el visto bueno del usuario y quedar registrada.
 - `.env` se carga una sola vez al arrancar (`load_dotenv()` en `main()`). **Cualquier cambio en `.env` requiere reiniciar el proceso** para tomar efecto — ver sección de despliegue.
 
 ## Cómo correr y probar
@@ -58,7 +58,7 @@ python3 -m py_compile kala-stream-download.py cleanup-recorded.py vk-vod-manual.
 python3 -m unittest -v test_vk_support.py test_vk_vod_manual.py
 ```
 
-129 tests al momento de escribir esto (107 del downloader + 22 de `vk-vod-manual.py`), cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
+136 tests al momento de escribir esto (112 del downloader + 24 de `vk-vod-manual.py`), cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
 
 **Gotcha de test nuevo (25-sep-2026)**: si simulas un fallo de `subprocess.run` para el rsync a Piero, la subida ahora reintenta con `time.sleep()` real de por medio (backoff exponencial) — sin `patch.object(downloader.time, "sleep")` el test sigue pasando pero tarda ~45s de más por caso. Revisa `PieroUploadRetryTests` como referencia.
 
@@ -95,17 +95,20 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kala.stream-download
 ```
 
 Logs:
-- `logs/kala-stream-downloader.log` — todo el downloader (detección, grabación, procesado).
+- `logs/kala-stream-downloader.log` — todo el downloader (detección, grabación, procesado). El estado offline se anota al empezar y luego cada 15 minutos (`OFFLINE_LOG_INTERVAL_SECONDS`), no en cada consulta. No tiene rotación: lo escribe `launchd` desde la salida del proceso.
 - `logs/piero-upload.log` — dedicado solo a la subida a Piero, separado a propósito para no mezclar.
 - `logs/piero-upload-manifest.json` — contador de partes por fecha+título+plataforma, no es un log legible.
+- `logs/piero-pending-uploads.json` — cola de subidas a Piero pendientes, que se retoman al arrancar. Tampoco es un log.
+
+Los logs y los mensajes de Telegram pasan por `redact_secrets()`, que reemplaza por `***` los secretos registrados en `build_config()`. Si agregas una credencial nueva, súmala a esa llamada de `register_secrets()`.
 
 Antes de reiniciar en medio de una sesión, comprueba que no haya nada en vuelo:
 ```bash
 ps aux | grep -iE "streamlink|handbrakecli" | grep -v grep
 ```
-Si hay un `streamlink` grabando o un `HandBrakeCLI` comprimiendo, espera a que termine — reiniciar no mata esos procesos hijos directamente, pero es más prudente no reiniciar el padre mientras hay tareas en curso.
+Si hay un `streamlink` grabando o un `HandBrakeCLI` comprimiendo, espera a que termine. **Reiniciar corta la grabación en curso**: `streamlink` corre en el mismo grupo de procesos que el servicio, y `launchd` cierra ese grupo completo (el plist no define `AbandonProcessGroup`). Solo `HandBrakeCLI` sobrevive, porque se lanza con `start_new_session=True`. Una grabación cortada así conserva su archivo en `recorded/`, pero nadie la procesa después.
 
-**Riesgo confirmado (13-sep-2026):** si reinicias el servicio mientras `HandBrakeCLI` está comprimiendo, la compresión sigue viva (queda detached, `start_new_session=True`), pero el hilo que la esperaba para disparar la subida a Piero muere con el proceso viejo — nadie sube ese archivo automáticamente cuando termine. Si esto pasa, hay que subirlo a mano (ver "Subida manual a Piero" más abajo). Ver `docs/vk-multiplatform-recording-plan.md` para el estado de una eventual corrección de raíz.
+**Riesgo confirmado (13-sep-2026):** si reinicias el servicio mientras `HandBrakeCLI` está comprimiendo, la compresión sigue viva (queda detached, `start_new_session=True`), pero el hilo que la esperaba para disparar la subida a Piero muere con el proceso viejo — nadie sube ese archivo automáticamente cuando termine. Desde entonces existe la cola `logs/piero-pending-uploads.json`: al arrancar, `recover_pending_piero_uploads()` retoma lo pendiente. **No lo subas también a mano sin revisar antes `logs/piero-upload.log`**, o quedará duplicado con otro número de parte. **Defecto conocido (25-dic-2026):** esa recuperación solo comprueba que el comprimido exista, no que esté terminado, así que reiniciar durante una compresión puede publicar un video incompleto. Ver D11 en `2026-12-25_DRIFT_REPORT.md`.
 
 ## Subida manual a Piero (cuando la automática no corrió)
 
@@ -151,7 +154,7 @@ Cada evento tiene un `.txt` genérico (ej. `live.txt`) compartido por Twitch y V
 2. **Nomenclatura interna vs. nomenclatura de publicación son cosas distintas**: el nombre en `processed/` lleva timestamp para garantizar unicidad; el nombre "limpio" (`piero_display_name()`, `fecha_título (N)[_vk].mp4`, **siempre numerado, incluida la parte 1**) se arma solo desde fecha+título, nunca desde el nombre del artefacto local. Se reserva **una sola vez por directo, en `handle_live_stream()`** (thread secuencial de detección, sin competencia entre segmentos) y se pasa ya resuelto (`clean_name`) a través de `start_recording_processing` → `process_recording` → `_process_recording`. **Nunca lo vuelvas a pedir dentro de `_process_recording()` o de la subida a Piero** — eso fue exactamente el bug real del 13-sep-2026: pedirlo en el thread de background per-segmento hace que el orden dependa de qué segmento termina de procesarse primero (uno chico puede adelantar a uno grande que empezó antes), no de cuándo se grabó cada uno.
 3. **Multi-parte**: el código no puede saber cuántas partes tendrá un directo cortado/reconectado. Solo automatiza `(N)` correlativo; el formato `(N-M)` con el total es ajuste manual del usuario.
 4. **Fallos de un paso no deben destruir el original**: compresión, archivado y subida a Piero solo *copian* — nunca mueven ni borran el `recorded_file`/`processed_file` salvo éxito explícito en modo `move`. Un fallo de portada en Piero no es un fallo de subida.
-5. **Todo feature nuevo, opt-in con default = comportamiento anterior.**
+5. **Todo feature nuevo, opt-in con default = comportamiento anterior** (excepciones registradas en "Config y `.env`").
 6. **JSON compartido entre procesos (`piero-upload-manifest.json`, `piero-pending-uploads.json`) siempre con `locked_json_file()`** (usa `fcntl.flock`, no solo `threading.Lock`) — el servicio automático y un script manual pueden tocarlo a la vez, como pasó el 13-sep-2026.
 
 ## EGM (Elephant-Goldfish Model)

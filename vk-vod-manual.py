@@ -301,11 +301,29 @@ def cmd_fetch(args: argparse.Namespace, cfg: dict) -> None:
     if final_path.exists() and not args.force:
         raise ManualToolError(f"Ya existe {final_path}. Usa --force para sobreescribir.")
 
-    download_vod(cfg, args.vod_url, raw_path)
+    # raw_path solo existe si una descarga anterior terminó completa: mientras
+    # baja se llama .part, así un corte nunca se confunde con un VOD entero.
+    if raw_path.exists() and not args.force:
+        logging.info(
+            "Reutilizando la descarga completa anterior: %s "
+            "(usa --force si era otro VOD y quieres descargar de nuevo)",
+            raw_path,
+        )
+    else:
+        part_path = cfg["upload_dir"] / f"{name}.part.mp4"
+        part_path.unlink(missing_ok=True)
+        download_vod(cfg, args.vod_url, part_path)
+        part_path.replace(raw_path)
+
     try:
         apply_faststart_remux(cfg, raw_path, fixed_path)
-    finally:
-        raw_path.unlink(missing_ok=True)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        fixed_path.unlink(missing_ok=True)
+        raise ManualToolError(
+            f"ffmpeg falló ({exc}). La descarga se conserva en {raw_path}; "
+            "repite el mismo comando para reintentar sin descargar de nuevo."
+        ) from exc
+    raw_path.unlink(missing_ok=True)
 
     compress_if_needed(cfg, fixed_path, final_path)
 

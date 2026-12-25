@@ -2,7 +2,7 @@
 
 Cada archivo `.txt` en esta carpeta controla el texto de una notificación de Telegram.
 
-Todos los eventos admiten `{platform}` (`twitch` o `vk`). Las notificaciones VK se controlan con `VK_NOTIFICATIONS_ENABLED` y están desactivadas por defecto.
+Todos los eventos admiten `{platform}` (`twitch` o `vk`). Las notificaciones VK se controlan con `VK_NOTIFICATIONS_ENABLED` y están desactivadas por defecto, salvo `vk_multipart_detected.txt`, que solo depende de `TELEGRAM_NOTIFY_VK_MULTIPART`.
 
 ## Público vs técnico (18-sep-2026)
 
@@ -55,7 +55,7 @@ Si necesitas escribir llaves literales en un mensaje, escápalas duplicándolas:
 | `piero_upload_done.txt` | Cuando la subida a Piero (rsync) termina correctamente. | `{platform}`, `{piero_file_name}`, `{piero_remote_dir}`, `{piero_public_url}` |
 | `piero_upload_error.txt` | Cuando falla la subida a Piero (no cuando solo falla la portada). | `{platform}`, `{artifact_name}`, `{details}` |
 | `piero_connectivity_error.txt` | Al iniciar, si `PIERO_UPLOAD_ENABLED=true` y el `ssh` de prueba a Piero falla. | `{details}` |
-| `multipart_detected.txt` | Solo VK: cuando un directo quedó grabado en más de una parte (probable corte de streamlink/CDN) y no llegó una parte más dentro de la ventana de continuación. Requiere `PIERO_UPLOAD_ENABLED=true`. | `{channel}`, `{stream_title}`, `{parts_count}`, `{cleanup_command}`, `{fetch_command}` |
+| `vk_multipart_detected.txt` | Solo VK: cuando un directo quedó grabado en más de una parte (probable corte de streamlink/CDN) y no llegó una parte más dentro de la ventana de continuación. Requiere `PIERO_UPLOAD_ENABLED=true`. | `{channel}`, `{stream_title}`, `{parts_count}`, `{cleanup_command}`, `{fetch_command}` |
 
 ## Placeholders usados actualmente
 
@@ -81,7 +81,7 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `compression_done.txt` | `{compressed_target_name}` |
 | `compression_error.txt` | `{returncode}`, `{log_file}` |
 | `archive_moved.txt` | `{archive_target}` |
-| `archive_copied.txt` | `{archive_public_url}`, `{processed_file_name}` |
+| `archive_copied.txt` | `{archive_public_url}`, `{archive_target_name}` |
 | `post_stream_vod_error.txt` | `{details}` |
 | `post_stream_vod_not_found.txt` | Sin placeholders |
 | `post_stream_vod_missing_id.txt` | Sin placeholders |
@@ -89,7 +89,7 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `piero_upload_done.txt` | `{platform}`, `{piero_file_name}`, `{piero_public_url}` |
 | `piero_upload_error.txt` | `{platform}`, `{artifact_name}`, `{details}` |
 | `piero_connectivity_error.txt` | `{details}` |
-| `multipart_detected.txt` | `{stream_title}`, `{parts_count}`, `{cleanup_command}`, `{fetch_command}` |
+| `vk_multipart_detected.txt` | `{stream_title}`, `{parts_count}`, `{cleanup_command}`, `{fetch_command}` |
 
 ## Significado de placeholders
 

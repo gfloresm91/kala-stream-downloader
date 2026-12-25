@@ -405,6 +405,55 @@ class CmdFetchTests(unittest.TestCase):
 
         self.assertEqual(manifest["20260917|HAN ESCUCHADO HABLAR DEL ANIME|vk"], 1)
 
+    def test_fetch_keeps_the_download_when_ffmpeg_fails_and_reuses_it(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_cfg(temp_dir)
+            name = "20260917_Titulo (1)_vk"
+            args = tool.build_parser().parse_args(["fetch", "https://example/record/1", name])
+            raw_path = cfg["upload_dir"] / f"{name}.raw.mp4"
+
+            def fake_download(cfg_, url, path):
+                path.write_bytes(b"vod completo")
+
+            def failing_remux(cfg_, raw, fixed):
+                fixed.write_bytes(b"a medias")
+                raise subprocess.CalledProcessError(1, ["ffmpeg"])
+
+            with patch.object(
+                tool, "download_vod", side_effect=fake_download
+            ) as download, patch.object(
+                tool, "apply_faststart_remux", side_effect=failing_remux
+            ):
+                for _ in range(2):
+                    with self.assertRaises(tool.ManualToolError):
+                        tool.cmd_fetch(args, cfg)
+                self.assertEqual(download.call_count, 1)
+
+                args.force = True
+                with self.assertRaises(tool.ManualToolError):
+                    tool.cmd_fetch(args, cfg)
+                self.assertEqual(download.call_count, 2)
+
+            self.assertEqual(raw_path.read_bytes(), b"vod completo")
+            self.assertEqual([p.name for p in cfg["upload_dir"].iterdir()], [raw_path.name])
+
+    def test_fetch_never_reuses_an_interrupted_download(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_cfg(temp_dir)
+            args = tool.build_parser().parse_args(
+                ["fetch", "https://example/record/1", "20260917_Titulo (1)_vk"]
+            )
+
+            def interrupted(cfg_, url, path):
+                path.write_bytes(b"parcial")
+                raise tool.ManualToolError("corte")
+
+            with patch.object(tool, "download_vod", side_effect=interrupted) as download:
+                for _ in range(2):
+                    with self.assertRaises(tool.ManualToolError):
+                        tool.cmd_fetch(args, cfg)
+            self.assertEqual(download.call_count, 2)
+
     def test_fetch_refuses_to_overwrite_without_force(self) -> None:
         with TemporaryDirectory() as temp_dir:
             cfg = build_cfg(temp_dir)

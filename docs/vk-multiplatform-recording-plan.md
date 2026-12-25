@@ -332,10 +332,10 @@ Decisiones confirmadas con el usuario antes de implementar:
 
 ### Arquitectura
 
-- `PieroUploadManifest` (JSON en `PIERO_MANIFEST_PATH`, con lock de proceso): asigna el número de parte por clave `fecha|título saneado|plataforma`. Primera subida del día para esa clave → sin sufijo; repeticiones → ` (2)`, ` (3)`, etc. Nunca renombra una subida anterior.
+- `PieroUploadManifest` (JSON en `PIERO_MANIFEST_PATH`, con lock de proceso): asigna el número de parte por clave `fecha|título saneado|plataforma`. Primera subida del día para esa clave → ` (1)`; repeticiones → ` (2)`, ` (3)`, etc. (la versión inicial dejaba la primera sin sufijo). Nunca renombra una subida anterior.
 - `piero_display_name()`: arma `YYYYMMDD_Título.mp4` / `..._vk.mp4` / `...(N).mp4` / `...(N)_vk.mp4`, reutilizando `sanitize_name()`.
 - `compress_processed_file()` ahora acepta un callback `on_ready(Path)` que se dispara con el artefacto final correcto: inmediato si no hubo compresión, con el comprimido si HandBrake tuvo éxito, o con el procesado sin comprimir como respaldo si HandBrake falla (ya tiene faststart).
-- `upload_to_piero()` / `run_piero_upload()` / `_upload_to_piero()`: corren en un thread daemon aparte por subida. Hacen `ssh mkdir -p` en la carpeta `AÑO/MM - MES` (mismo criterio que `dated_archive_subfolder()`, reutilizado), `rsync -avh --partial --partial-dir=.rsync-partial`, y luego `ssh ... generate-vod-posters.py --missing-only`. Un fallo de portada se loguea como warning pero **no** se trata como fallo de subida (el archivo ya está en Piero); un fallo de `rsync`/`ssh` sí dispara `piero_upload_error` y no se llega a notificar éxito.
+- `upload_to_piero()` / `run_piero_upload()` / `_upload_to_piero()`: corren en un thread daemon aparte por subida. Hacen `ssh mkdir -p` en la carpeta `AÑO/MM - MES` (mismo criterio que `dated_archive_subfolder()`, reutilizado), `rsync -avh --partial --partial-dir=.rsync-partial`, y luego `ssh ... generate-vod-posters.py --missing-only --min-age-seconds 0` (la segunda opción se agregó el 25-dic-2026: sin ella el generador rechazaba archivos recientes y faltaban portadas). Un fallo de portada se loguea como warning pero **no** se trata como fallo de subida (el archivo ya está en Piero); un fallo de `rsync`/`ssh` sí dispara `piero_upload_error` y no se llega a notificar éxito.
 - `get_piero_logger()`: logger dedicado (`PIERO_UPLOAD_LOG_PATH`, por defecto `logs/piero-upload.log`) con su propio `FileHandler` y `propagate=False`, para no mezclarse con `logs/kala-stream-downloader.log`. Responde al punto 1 planteado por el usuario ("no tengo dónde ver el progreso de la subida").
 - Todo el mecanismo aplica igual a Twitch y VK porque comparten `compress_processed_file()`/`_process_recording()`; el manifiesto los distingue por la clave de plataforma.
 
@@ -412,7 +412,7 @@ Tests: 64 → 76 casos (`PieroConnectivityCheckTests`, `PieroPendingUploadQueueT
 
 ## Pruebas existentes
 
-`test_vk_support.py` cubre actualmente 76 casos (ver actualizaciones posteriores más abajo para el detalle de las clases agregadas después de esta lista) en nueve clases (`VkSupportTests`, `CleanupVkTests`, `ConcurrentIntegrationTests`, `ProcessingResilienceTests`, `MainWiringTests`, `PieroNamingTests`, `CompressionOnReadyTests`, `PieroUploadTests`, `PieroUploadIntegrationTests`). Los primeros 38 casos están detallados arriba; los 21 restantes cubren la Etapa 5 (nomenclatura y manifiesto de Piero, el callback `on_ready` de compresión en sus 4 escenarios, ssh/rsync/poster mockeados con manejo de errores, el toggle dedicado de notificación, y la elección de artefacto extremo a extremo) — ver el detalle en la sección "Etapa 5 implementada" más arriba.
+Registro histórico; el total vigente está en `AGENTS.md`. En ese momento, `test_vk_support.py` cubría 76 casos en nueve clases (`VkSupportTests`, `CleanupVkTests`, `ConcurrentIntegrationTests`, `ProcessingResilienceTests`, `MainWiringTests`, `PieroNamingTests`, `CompressionOnReadyTests`, `PieroUploadTests`, `PieroUploadIntegrationTests`). Los primeros 38 casos están detallados arriba; los 21 restantes cubren la Etapa 5 (nomenclatura y manifiesto de Piero, el callback `on_ready` de compresión en sus 4 escenarios, ssh/rsync/poster mockeados con manejo de errores, el toggle dedicado de notificación, y la elección de artefacto extremo a extremo) — ver el detalle en la sección "Etapa 5 implementada" más arriba.
 
 1. VK desactivado por defecto;
 2. derivación del nombre del canal y aislamiento de rutas;
@@ -515,7 +515,9 @@ VK puede entregar menos metadata o valores diferentes a Twitch. El código usa f
 
 Dos grabaciones, dos reparaciones FFmpeg o dos compresiones HandBrake pueden competir por CPU, disco y red. Medir antes de habilitar compresión simultánea en producción y limitar concurrencia si fuera necesario.
 
-### 7. Publicación automática aún no cerrada
+### 7. Publicación automática (resuelto en la Etapa 5)
+
+Riesgo original, conservado como registro: la subida automática ya está integrada en el downloader.
 
 `upload-lives.sh` resuelve el flujo manual de rsync + posters, pero no está conectado automáticamente al final del downloader. Antes de hacerlo hay que decidir cuál archivo se publica: procesado normal, comprimido o copia de OneDrive, y asegurar ejecución exactamente una vez.
 
@@ -564,7 +566,7 @@ Criterio de salida: cumplido, aunque no como piloto controlado sino como inciden
 ### Etapa 4 — despliegue estable  ✅ con un gotcha real corregido
 
 - [x] LaunchAgent (`com.kala.stream-downloader`) confirmado como el servicio/supervisor, con `KeepAlive=true`/`RunAtLoad=true` — reinicio automático ante fallo fatal ya cubierto de fábrica por macOS;
-- [x] plist versionado en [deploy/com.kala.stream-downloader.plist](deploy/com.kala.stream-downloader.plist) (antes solo vivía en `~/Library/LaunchAgents/`, sin respaldo en el repo);
+- [x] plist versionado en [deploy/com.kala.stream-downloader.plist](../deploy/com.kala.stream-downloader.plist) (antes solo vivía en `~/Library/LaunchAgents/`, sin respaldo en el repo);
 - [x] rutas persistentes confirmadas (`/Users/gabriel/Lives/Records`, OneDrive, Piero);
 - [ ] notificaciones VK: siguen en `false`, pendiente de decisión del usuario, no bloqueante;
 - [x] **gotcha real encontrado y corregido (13-sep-2026)**: el `PATH` por defecto de un LaunchAgent no incluye Homebrew, y `ssh piero` depende de `cloudflared` (instalado por Homebrew) vía `ProxyCommand`. Sin el `PATH` correcto, todo `ssh`/`rsync` que lanza el downloader falla en silencio con `exit status 255` — la grabación y el procesado siguen funcionando normal, solo la subida a Piero falla, y no se nota sin revisar `logs/piero-upload.log`. Corregido agregando `EnvironmentVariables` con el `PATH` completo al plist. Ver `AGENTS.md` para el detalle y cómo reinstalar el LaunchAgent correctamente.
@@ -669,7 +671,7 @@ No se encontró (tras investigar la API pública `api.live.vkvideo.ru/v1` y el b
 
 ### `vk-vod-manual.py` (nuevo)
 
-Script standalone con dos subcomandos, reutiliza `.env` y helpers de `kala-stream-download.py` vía el mismo truco `importlib` que ya usan los tests (`sanitize_name`, `dated_archive_subfolder`, `piero_public_url`, `piero_display_name`, `PieroUploadManifest`/`locked_json_file`) — cero cambios al downloader principal para que exista.
+Script standalone con dos subcomandos, reutiliza `.env` y helpers de `kala-stream-download.py` vía el mismo truco `importlib` que ya usan los tests (`sanitize_name`, `dated_archive_subfolder`, `piero_public_url`, `PieroUploadManifest`/`locked_json_file`) — cero cambios al downloader principal para que exista.
 
 - **`cleanup <nombre1> [<nombre2> ...]`**: antes de borrar nada, busca en `ps aux` procesos (`HandBrakeCLI`/`rsync`/`ssh`) que mencionen alguno de los nombres — si hay, pide confirmación y los mata (`SIGTERM`) antes de tocar archivos, para no borrar algo que otro proceso está escribiendo/leyendo en ese momento. Luego busca y muestra qué existe en 4 ubicaciones (Upload local + `.handbrake.log`, OneDrive, video en Piero, portadas en Piero — que viven en un árbol espejo `/archive/drive/posters/<AÑO>/<MES>/`, NO junto al video) y pide confirmación antes de borrar. Si el nombre calza con el patrón `<título> (N)_vk`, también quita esa clave del manifiesto — pero solo si `N` coincide exactamente con el contador actual (si no, alguien más ya avanzó el contador y no corresponde tocarlo). Al final recuerda revisar el catálogo web (`resubidos.lolweapon.com`, otro repo/servidor) por si ya indexó el archivo — eso no se automatizó.
 - **`fetch <url-del-vod> <nombre-final>`**: descarga con streamlink, remux+faststart con ffmpeg (mismos flags que `run_ffmpeg_fix`), comprime con HandBrake solo si supera `TWITCH_COMPRESS_MIN_SIZE_GB` (mismo preset), copia a OneDrive, sube a Piero (mismo patrón rsync que `upload-lives.sh`), genera portada, registra la parte en el manifiesto (opt-out con `--no-register-manifest`), y al final imprime la URL pública de Piero. El nombre final lo escribe el usuario a mano — VK reporta títulos genéricos ("test"), así que normalmente es el título de Twitch + `_vk`.
@@ -785,7 +787,7 @@ Nunca usar `git reset --hard` para esta operación y nunca eliminar `.env`.
 
 1. Leer este documento completo.
 2. Leer `README.md`, `.env_example`, `kala-stream-download.py`, `cleanup-recorded.py`, `test_vk_support.py` y `telegram_templates/README.md`.
-3. Ejecutar `git status --short` antes de editar: el soporte VK puede seguir sin commit.
+3. Ejecutar `git status --short` antes de editar, por si hay cambios sin commit.
 4. No imprimir ni modificar `.env` salvo petición explícita del usuario.
 5. Confirmar si el objetivo actual es grabación VK, despliegue, limpieza o publicación al NAS; son etapas distintas.
 6. Mantener `VK_ENABLED=false` como valor predeterminado.
@@ -799,5 +801,5 @@ Prompt sugerido para continuar:
 
 ```text
 Trabaja en /Users/gabriel/Developer/kala-apps/kala-stream-downloader.
-Lee docs/vk-multiplatform-recording-plan.md completo y revisa el working tree antes de editar. El soporte VK está implementado localmente pero puede seguir sin commit. No imprimas .env ni secretos. Mantén Twitch compatible, VK opcional por defecto, rutas aisladas y nombres sin sobrescritura. Indica el estado real de la etapa solicitada, ejecuta las pruebas proporcionales y actualiza el plan con la evidencia.
+Lee docs/vk-multiplatform-recording-plan.md completo y revisa el working tree antes de editar. El soporte VK y la subida a Piero están en producción. Lee también AGENTS.md. No imprimas .env ni secretos. Mantén Twitch compatible, VK opcional por defecto, rutas aisladas y nombres sin sobrescritura. Indica el estado real de la etapa solicitada, ejecuta las pruebas proporcionales y actualiza el plan con la evidencia.
 ```

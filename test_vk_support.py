@@ -1407,6 +1407,7 @@ class PieroUploadTests(unittest.TestCase):
             self.assertIn(str(artifact), calls[1].args[0])
             self.assertEqual(calls[2].args[0][0], "ssh")
             self.assertIn("generate-vod-posters.py", calls[2].args[0][2])
+            self.assertIn("--missing-only --min-age-seconds 0", calls[2].args[0][2])
             self.assertIn("2026/09 - SEPTIEMBRE", calls[2].args[0][2])
 
             notify_template.assert_called_once()
@@ -2720,6 +2721,91 @@ class TelegramAudienceRoutingTests(unittest.TestCase):
         calls = [c for c in notify_template.call_args_list if c.args[0] == "piero_upload_done"]
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].kwargs.get("audience"), "public")
+
+
+class SecretRedactionTests(unittest.TestCase):
+    SECRETS = ("cliente/secreto+1", "oauth-privado-1", "123456:token-del-bot")
+
+    def setUp(self) -> None:
+        patcher = patch.object(downloader, "_known_secrets", set())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def build(self, temp_dir: str):
+        client_secret, oauth, bot_token = self.SECRETS
+        return build_test_config(
+            temp_dir,
+            "--client-secret", client_secret,
+            "--oauth-private", oauth,
+            "--telegram-notifications-enabled",
+            "--telegram-bot-token", bot_token,
+            "--telegram-chat-id", "1",
+        )
+
+    def test_formatter_hides_secrets_in_message_and_traceback(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            self.build(temp_dir)
+        encoded = downloader.quote(self.SECRETS[0], safe="")
+        try:
+            raise RuntimeError(f"https://x/?s={encoded} {' '.join(self.SECRETS)}")
+        except RuntimeError as exc:
+            record = downloader.logging.LogRecord(
+                "x", 40, "f", 1, "fallo: %s", (exc,), sys.exc_info()
+            )
+        text = downloader.RedactingFormatter("%(message)s").format(record)
+        self.assertIn("Traceback", text)
+        for secret in (*self.SECRETS, encoded):
+            self.assertNotIn(secret, text)
+
+    def test_telegram_message_never_carries_secrets(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build(temp_dir)
+        with patch.object(downloader.requests, "post") as post:
+            downloader.TelegramNotifier(cfg).send_sync(f"Detalle: {self.SECRETS[0]}")
+        self.assertEqual(post.call_args.kwargs["data"]["text"], "Detalle: ***")
+
+    def test_twitch_secret_travels_in_the_body_not_in_the_url(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            recorder = downloader.TwitchRecorder(self.build(temp_dir))
+        session = MagicMock()
+        session.post.return_value.json.return_value = {"access_token": "abc"}
+        self.assertEqual(recorder.get_app_oauth_token_for_session(session), "abc")
+        kwargs = session.post.call_args.kwargs
+        self.assertNotIn("params", kwargs)
+        self.assertEqual(kwargs["data"]["client_secret"], self.SECRETS[0])
+
+
+class OfflineLogTests(unittest.TestCase):
+    def test_logs_first_check_then_only_after_the_interval(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            recorder = downloader.TwitchRecorder(build_test_config(temp_dir))
+        interval = downloader.OFFLINE_LOG_INTERVAL_SECONDS
+        with patch.object(
+            downloader.time, "monotonic", side_effect=[10, 15, 10 + interval]
+        ), patch.object(downloader.logging, "log") as log:
+            for _ in range(3):
+                recorder.log_offline("canal")
+        info, debug = downloader.logging.INFO, downloader.logging.DEBUG
+        self.assertEqual([c.args[0] for c in log.call_args_list], [info, debug, info])
+
+    def test_going_live_resets_the_reminder_on_both_platforms(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir, "--vk-stream-url", "https://live.vkvideo.ru/redbreake"
+            )
+            for recorder in (downloader.TwitchRecorder(cfg), downloader.VkRecorder(cfg)):
+                with self.subTest(platform=recorder.platform), patch.object(
+                    recorder, "get_live_stream_info",
+                    side_effect=[None, None, {"title": "x"}, None, KeyboardInterrupt],
+                ), patch.object(recorder, "handle_live_stream"), patch.object(
+                    downloader.time, "sleep"
+                ), patch.object(downloader.logging, "log") as log:
+                    with self.assertRaises(KeyboardInterrupt):
+                        recorder.loopcheck()
+                    info, debug = downloader.logging.INFO, downloader.logging.DEBUG
+                    self.assertEqual(
+                        [c.args[0] for c in log.call_args_list], [info, debug, info]
+                    )
 
 
 class CrossProcessLockingTests(unittest.TestCase):

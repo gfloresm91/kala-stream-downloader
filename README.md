@@ -124,6 +124,9 @@ PIERO_UPLOAD_LOG_PATH=logs/piero-upload.log
 PIERO_MANIFEST_PATH=logs/piero-upload-manifest.json
 PIERO_PENDING_QUEUE_PATH=logs/piero-pending-uploads.json
 PIERO_PUBLIC_BASE_URL=https://drive.kala-vods.com
+PIERO_PART_CONTINUATION_MINUTES=10
+PIERO_UPLOAD_RETRY_MAX=3
+PIERO_UPLOAD_RETRY_DELAY_SECONDS=15
 
 CLEANUP_STREAM_FILES_MIN_AGE_HOURS=24
 CLEANUP_STREAM_FILES_TARGETS=recorded,processed
@@ -132,14 +135,17 @@ TELEGRAM_NOTIFICATIONS_ENABLED=false
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_CHAT_ID=
 TELEGRAM_MESSAGE_THREAD_ID=
+TELEGRAM_TECH_MESSAGE_THREAD_ID=
 TELEGRAM_NOTIFY_STARTUP=true
 TELEGRAM_NOTIFY_LIVE=true
 TELEGRAM_NOTIFY_RECORDING_STARTED=true
 TELEGRAM_NOTIFY_RECORDING_DONE=true
 TELEGRAM_NOTIFY_PROCESSED=true
 TELEGRAM_NOTIFY_POST_TASKS=true
+TELEGRAM_NOTIFY_ARCHIVE=true
 TELEGRAM_NOTIFY_ERRORS=true
 TELEGRAM_NOTIFY_PIERO_UPLOAD=true
+TELEGRAM_NOTIFY_VK_MULTIPART=true
 TELEGRAM_TEMPLATES_PATH=telegram_templates
 
 FFMPEG_BINARY=ffmpeg
@@ -388,7 +394,7 @@ Controlan los reintentos internos de Streamlink al comenzar una grabación VK. C
 
 `VK_NOTIFICATIONS_ENABLED`
 
-Permite notificaciones Telegram para eventos VK. Por defecto es `false`, por lo que ningún evento o error VK genera mensajes. `TELEGRAM_NOTIFICATIONS_ENABLED` también debe estar activo para poder habilitarlas en el futuro.
+Permite notificaciones Telegram para eventos VK. Por defecto es `false`, por lo que los eventos y errores de VK no generan mensajes. La excepción es el aviso de directo grabado en varias partes, que se controla solo con `TELEGRAM_NOTIFY_VK_MULTIPART`. `TELEGRAM_NOTIFICATIONS_ENABLED` debe estar activo en ambos casos.
 
 ## Subida automática a Piero (NAS)
 
@@ -565,6 +571,8 @@ Si activas la compresión, el archivo comprimido se genera con este patrón:
 
 - `YYYYMMDD_<titulo_stream>_HHhMMmSSs_compressed.mp4`
 
+Con `TWITCH_CLEAN_ARTIFACT_NAMES=true` se usa en su lugar el nombre limpio, por ejemplo `YYYYMMDD_<titulo_stream> (1).mp4`.
+
 ## Notas
 
 - `TWITCH_OAUTH_PRIVATE` es opcional.
@@ -584,7 +592,26 @@ Si activas la compresión, el archivo comprimido se genera con este patrón:
 - Las notificaciones de Telegram se envían en background y no bloquean la detección ni el inicio de grabación. Si Telegram no responde, el flujo principal continúa.
 - Solo el aviso de error fatal intenta enviarse antes de que el proceso termine.
 
+## Servicio en macOS
+
+El despliegue vigente es un LaunchAgent. Su definición está en [deploy/com.kala.stream-downloader.plist](deploy/com.kala.stream-downloader.plist). Para instalarlo:
+
+```bash
+cp deploy/com.kala.stream-downloader.plist ~/Library/LaunchAgents/com.kala.stream-downloader.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kala.stream-downloader.plist
+```
+
+Para reiniciarlo tras cambiar el código o `.env`:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.kala.stream-downloader
+```
+
+Reiniciar corta la grabación en curso. Los detalles y precauciones están en [AGENTS.md](AGENTS.md).
+
 ## Limpieza automática en producción
+
+El LaunchAgent no ejecuta la limpieza: en macOS, `cleanup-recorded.py` se corre a mano. Lo que sigue es para Linux.
 
 En un servidor con `systemd`, crea un servicio one-shot para ejecutar la limpieza:
 
