@@ -41,10 +41,43 @@ def build_test_config(root_path: str, *extra_args: str):
             "client-secret",
             "--root-path",
             root_path,
+            # Nunca los logs/ reales: extra_args puede reemplazarlos.
+            "--piero-manifest-path",
+            str(Path(root_path) / "manifest.json"),
+            "--piero-pending-queue-path",
+            str(Path(root_path) / "pending.json"),
+            "--piero-upload-log-path",
+            str(Path(root_path) / "piero.log"),
             *extra_args,
         ]
     )
     return downloader.build_config(args)
+
+
+class FakePiero:
+    """Simula `subprocess.run` contra Piero: tras un rsync, el `stat` remoto
+    describe el archivo subido, salvo que `existing` indique otro video.
+    `fail(cmd)` puede lanzar un error antes de responder."""
+
+    def __init__(self, fail=None, existing=None) -> None:
+        self.fail = fail
+        self.existing = existing
+        self.uploaded = None
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(cmd)
+        if self.fail:
+            self.fail(cmd)
+        if cmd[0] == "rsync":
+            self.uploaded = Path(cmd[-2])
+        stdout = ""
+        if cmd[0] == "ssh" and cmd[2].startswith("stat "):
+            stdout = self.existing
+            if stdout is None:
+                info = self.uploaded.stat()
+                stdout = f"{info.st_size} {int(info.st_mtime)}\n"
+        return CompletedProcess(cmd, 0, stdout=stdout)
 
 
 class VkSupportTests(unittest.TestCase):
@@ -1394,21 +1427,25 @@ class PieroUploadTests(unittest.TestCase):
             artifact = Path(temp_dir) / "artifact.mp4"
             artifact.write_bytes(b"data")
 
-            with patch.object(downloader.subprocess, "run") as run, patch.object(
+            with patch.object(
+                downloader.subprocess, "run", side_effect=FakePiero()
+            ) as run, patch.object(
                 recorder, "notify_template"
             ) as notify_template:
                 recorder.run_piero_upload(artifact, "20260902", "Mi Titulo")
 
             calls = run.call_args_list
-            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(calls), 4)
             self.assertEqual(calls[0].args[0][0], "ssh")
             self.assertIn("mkdir -p", calls[0].args[0][2])
             self.assertEqual(calls[1].args[0][0], "rsync")
             self.assertIn(str(artifact), calls[1].args[0])
-            self.assertEqual(calls[2].args[0][0], "ssh")
-            self.assertIn("generate-vod-posters.py", calls[2].args[0][2])
-            self.assertIn("--missing-only --min-age-seconds 0", calls[2].args[0][2])
-            self.assertIn("2026/09 - SEPTIEMBRE", calls[2].args[0][2])
+            self.assertIn("--ignore-existing", calls[1].args[0])
+            self.assertIn("stat -c '%s %Y'", calls[2].args[0][2])
+            self.assertEqual(calls[3].args[0][0], "ssh")
+            self.assertIn("generate-vod-posters.py", calls[3].args[0][2])
+            self.assertIn("--missing-only --min-age-seconds 0", calls[3].args[0][2])
+            self.assertIn("2026/09 - SEPTIEMBRE", calls[3].args[0][2])
 
             notify_template.assert_called_once()
             self.assertEqual(notify_template.call_args.args[0], "piero_upload_done")
@@ -1439,7 +1476,9 @@ class PieroUploadTests(unittest.TestCase):
             compressed_artifact = Path(temp_dir) / "20260902_clip_compressed.mp4"
             compressed_artifact.write_bytes(b"data")
 
-            with patch.object(downloader.subprocess, "run"), patch.object(
+            with patch.object(
+                downloader.subprocess, "run", side_effect=FakePiero()
+            ), patch.object(
                 recorder, "notify_template"
             ) as notify_template:
                 recorder.run_piero_upload(compressed_artifact, "20260902", "Mi Titulo")
@@ -1466,7 +1505,9 @@ class PieroUploadTests(unittest.TestCase):
             artifact = Path(temp_dir) / "artifact.mp4"
             artifact.write_bytes(b"data")
 
-            with patch.object(downloader.subprocess, "run"), patch.object(
+            with patch.object(
+                downloader.subprocess, "run", side_effect=FakePiero()
+            ), patch.object(
                 recorder, "notify_template"
             ) as notify_template:
                 recorder.run_piero_upload(artifact, "20260902", "Mi Titulo")
@@ -1487,13 +1528,12 @@ class PieroUploadTests(unittest.TestCase):
             artifact = Path(temp_dir) / "artifact.mp4"
             artifact.write_bytes(b"data")
 
-            def fake_run(cmd, check=True):
+            def fail(cmd):
                 if cmd[0] == "ssh" and "generate-vod-posters" in cmd[2]:
                     raise downloader.subprocess.CalledProcessError(1, cmd)
-                return None
 
             with patch.object(
-                downloader.subprocess, "run", side_effect=fake_run
+                downloader.subprocess, "run", side_effect=FakePiero(fail)
             ), patch.object(recorder, "notify_template") as notify_template:
                 recorder.run_piero_upload(artifact, "20260902", "Mi Titulo")
 
@@ -1514,13 +1554,12 @@ class PieroUploadTests(unittest.TestCase):
             artifact = Path(temp_dir) / "artifact.mp4"
             artifact.write_bytes(b"data")
 
-            def fake_run(cmd, check=True):
+            def fail(cmd):
                 if cmd[0] == "rsync":
                     raise downloader.subprocess.CalledProcessError(1, cmd)
-                return None
 
             with patch.object(
-                downloader.subprocess, "run", side_effect=fake_run
+                downloader.subprocess, "run", side_effect=FakePiero(fail)
             ), patch.object(
                 recorder, "notify_template"
             ) as notify_template, patch.object(downloader.time, "sleep") as sleep:
@@ -1602,15 +1641,14 @@ class PieroUploadRetryTests(unittest.TestCase):
 
             rsync_calls = {"n": 0}
 
-            def fake_run(cmd, check=True):
+            def fail(cmd):
                 if cmd[0] == "rsync":
                     rsync_calls["n"] += 1
                     if rsync_calls["n"] == 1:
                         raise downloader.subprocess.CalledProcessError(1, cmd)
-                return None
 
             with patch.object(
-                downloader.subprocess, "run", side_effect=fake_run
+                downloader.subprocess, "run", side_effect=FakePiero(fail)
             ), patch.object(
                 recorder, "notify_template"
             ) as notify_template, patch.object(downloader.time, "sleep") as sleep:
@@ -1639,13 +1677,12 @@ class PieroUploadRetryTests(unittest.TestCase):
             artifact = Path(temp_dir) / "artifact.mp4"
             artifact.write_bytes(b"data")
 
-            def fake_run(cmd, check=True):
+            def fail(cmd):
                 if cmd[0] == "rsync":
                     raise downloader.subprocess.CalledProcessError(1, cmd)
-                return None
 
             with patch.object(
-                downloader.subprocess, "run", side_effect=fake_run
+                downloader.subprocess, "run", side_effect=FakePiero(fail)
             ), patch.object(recorder, "notify_template"), patch.object(
                 downloader.time, "sleep"
             ) as sleep:
@@ -1669,13 +1706,12 @@ class PieroUploadRetryTests(unittest.TestCase):
             artifact = Path(temp_dir) / "artifact.mp4"
             artifact.write_bytes(b"data")
 
-            def fake_run(cmd, check=True):
+            def fail(cmd):
                 if cmd[0] == "rsync":
                     raise downloader.subprocess.CalledProcessError(1, cmd)
-                return None
 
             with patch.object(
-                downloader.subprocess, "run", side_effect=fake_run
+                downloader.subprocess, "run", side_effect=FakePiero(fail)
             ), patch.object(
                 recorder, "notify_template"
             ) as notify_template, patch.object(downloader.time, "sleep") as sleep:
@@ -1839,7 +1875,9 @@ class PieroUploadIntegrationTests(unittest.TestCase):
                 recorder, "run_ffmpeg_fix", side_effect=lambda i, o: o.write_bytes(b"fixed")
             ), patch.object(recorder, "archive_processed_file"), patch.object(
                 recorder, "start_post_stream_tasks"
-            ), patch.object(downloader.subprocess, "run"), patch.object(
+            ), patch.object(
+                downloader.subprocess, "run", side_effect=FakePiero()
+            ), patch.object(
                 downloader.threading, "Thread", _SyncThread
             ):
                 recorder._process_recording(
@@ -2710,10 +2748,11 @@ class TelegramAudienceRoutingTests(unittest.TestCase):
             artifact = Path(temp_dir) / "video.mp4"
             artifact.write_bytes(b"data")
 
-            with patch.object(downloader.subprocess, "run") as run_mock, patch.object(
+            with patch.object(
+                downloader.subprocess, "run", side_effect=FakePiero()
+            ), patch.object(
                 recorder, "notify_template"
             ) as notify_template:
-                run_mock.return_value = CompletedProcess([], 0)
                 recorder._upload_to_piero(
                     artifact, "20260904", "Titulo", downloader.logging.getLogger("test")
                 )
@@ -2863,6 +2902,258 @@ for _ in range(int(sys.argv[3])):
             ]
 
         self.assertEqual(final_count, increments_per_process * process_count)
+
+
+class StateFileTests(unittest.TestCase):
+    DAMAGED = (b"", b"{", b"[1]", b"\xff\xfe")
+
+    def damaged_copies(self, path: Path) -> list[Path]:
+        return list(path.parent.glob(f"{path.name}.damaged-*"))
+
+    def test_damaged_counter_restores_the_backup_and_warns(self) -> None:
+        for content in self.DAMAGED:
+            with self.subTest(content=content), TemporaryDirectory() as temp_dir:
+                path = Path(temp_dir) / "manifest.json"
+                on_damaged = MagicMock()
+                manifest = downloader.PieroUploadManifest(path, on_damaged=on_damaged)
+                for _ in range(3):
+                    manifest.next_part_number("k")
+                path.write_bytes(content)
+
+                # La copia va una parte atrás: guardaba 2, así que repite el 3.
+                self.assertEqual(manifest.next_part_number("k"), 3)
+                self.assertEqual(manifest.next_part_number("k"), 4)
+
+                copies = self.damaged_copies(path)
+                self.assertEqual([c.read_bytes() for c in copies], [content])
+                on_damaged.assert_called_once()
+                self.assertEqual(on_damaged.call_args.args[:2], (path, copies[0]))
+
+    def test_damaged_counter_without_a_valid_backup_starts_empty(self) -> None:
+        for backup in (None, b"{"):
+            with self.subTest(backup=backup), TemporaryDirectory() as temp_dir:
+                path = Path(temp_dir) / "manifest.json"
+                path.write_bytes(b"{")
+                if backup is not None:
+                    Path(f"{path}.bak").write_bytes(backup)
+                with patch.object(downloader.logging, "error"):
+                    self.assertEqual(
+                        downloader.PieroUploadManifest(path).next_part_number("k"), 1
+                    )
+                self.assertEqual(len(self.damaged_copies(path)), 1)
+
+    def test_a_failing_warning_does_not_stop_the_numbering(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "manifest.json"
+            path.write_bytes(b"{")
+            manifest = downloader.PieroUploadManifest(
+                path, on_damaged=MagicMock(side_effect=RuntimeError("sin red"))
+            )
+            self.assertEqual(manifest.next_part_number("k"), 1)
+
+    def test_register_part_never_lowers_the_counter(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            manifest = downloader.PieroUploadManifest(Path(temp_dir) / "manifest.json")
+            self.assertEqual(manifest.register_part("k", 4), 4)
+            self.assertEqual(manifest.register_part("k", 2), 4)
+            self.assertEqual(manifest.next_part_number("k"), 5)
+
+    def test_damaged_queue_is_only_repaired_by_the_downloader(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "pending.json"
+            path.write_bytes(b"{")
+
+            with self.assertRaises(downloader.StateFileDamaged):
+                downloader.PieroPendingUploadQueue(path).all()
+            self.assertEqual(path.read_bytes(), b"{")
+
+            queue = downloader.PieroPendingUploadQueue(path, repair=True)
+            self.assertEqual(queue.all(), {})
+            self.assertTrue(queue.was_damaged)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {})
+            self.assertEqual(len(self.damaged_copies(path)), 1)
+
+    def test_reading_a_missing_file_does_not_create_it(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "pending.json"
+            self.assertEqual(downloader.PieroPendingUploadQueue(path).all(), {})
+            self.assertFalse(path.exists())
+
+    def test_an_interrupted_write_keeps_the_previous_content(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "manifest.json"
+            manifest = downloader.PieroUploadManifest(path)
+            manifest.next_part_number("k")
+            for step in ("fsync", "replace"):
+                with self.subTest(step=step), patch.object(
+                    downloader.os, step, side_effect=OSError("disco lleno")
+                ), self.assertRaises(OSError):
+                    manifest.next_part_number("k")
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"k": 1})
+            self.assertEqual(manifest.next_part_number("k"), 2)
+
+    def test_vk_warns_even_with_its_notifications_disabled(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(
+                temp_dir,
+                "--telegram-notifications-enabled",
+                "--telegram-bot-token",
+                "token123",
+                "--telegram-chat-id",
+                "chat123",
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--no-vk-notifications-enabled",
+            )
+            cfg.piero_pending_queue_path.write_bytes(b"{")
+            recorder = downloader.VkRecorder(cfg)
+            with patch.object(recorder._multipart_alert_notifier, "send") as send:
+                recorder.piero_pending_queue.all()
+
+        send.assert_called_once()
+        self.assertIn("pending.json", send.call_args.args[0])
+        self.assertNotIn("{", send.call_args.args[0])
+
+
+class PublishNameReservationTests(unittest.TestCase):
+    NAME = "20260930_Titulo (1).mp4"
+
+    def build_recorder(self, temp_dir: str, *extra: str):
+        return downloader.TwitchRecorder(
+            build_test_config(
+                temp_dir,
+                "--compress-processed-enabled",
+                "--compress-processed-path",
+                str(Path(temp_dir) / "Upload"),
+                "--archive-processed-enabled",
+                "--archive-processed-path",
+                str(Path(temp_dir) / "OneDrive"),
+                "--archive-group-by-date",
+                *extra,
+            )
+        )
+
+    def test_skips_a_number_taken_in_any_local_place(self) -> None:
+        # La carpeta de OneDrive usa la fecha real de la parte, no la de
+        # numeración, cuando el directo cruza de mes.
+        for place in ("Upload", "OneDrive/2026/10 - OCTUBRE", "cola"):
+            with self.subTest(place=place), TemporaryDirectory() as temp_dir:
+                recorder = self.build_recorder(temp_dir, "--clean-artifact-names")
+                if place == "cola":
+                    recorder.piero_pending_queue.add(
+                        processed_file="x",
+                        present_date="20260930",
+                        stream_title="Titulo",
+                        platform="twitch",
+                        display_name=self.NAME,
+                    )
+                else:
+                    folder = Path(temp_dir) / place
+                    folder.mkdir(parents=True)
+                    (folder / self.NAME).write_bytes(b"x")
+                self.assertEqual(
+                    recorder.build_piero_display_name(
+                        "20260930", "Titulo", archive_date="20261001"
+                    ),
+                    "20260930_Titulo (2).mp4",
+                )
+
+    def test_ignores_folders_that_use_internal_names(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            recorder = self.build_recorder(temp_dir, "--no-clean-artifact-names")
+            (Path(temp_dir) / "Upload").mkdir()
+            (Path(temp_dir) / "Upload" / self.NAME).write_bytes(b"x")
+            self.assertEqual(
+                recorder.build_piero_display_name("20260930", "Titulo"), self.NAME
+            )
+
+    def test_an_unreadable_folder_does_not_block_the_recording(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            recorder = self.build_recorder(temp_dir, "--clean-artifact-names")
+            with patch.object(downloader.Path, "exists", side_effect=PermissionError("no")), patch.object(
+                recorder.piero_manifest, "next_part_number", return_value=1
+            ):
+                name = recorder.build_piero_display_name("20260930", "Titulo")
+        self.assertEqual(name, self.NAME)
+
+    def test_a_long_title_keeps_the_number_in_every_destination(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            recorder = self.build_recorder(temp_dir, "--clean-artifact-names")
+            names = [
+                recorder.build_piero_display_name("20260930", "T" * 300) for _ in range(2)
+            ]
+            for folder in recorder._clean_name_folders("20260930"):
+                for number, name in enumerate(names, 1):
+                    self.assertTrue(name.startswith("20260930_TT"))
+                    self.assertTrue(name.endswith(f" ({number}).mp4"))
+                    target = folder / name
+                    self.assertEqual(recorder.make_safe_unique_file(target), target)
+                    self.assertLess(
+                        len(str(folder / f"{target.stem}.compressing.mp4")),
+                        downloader.MAX_PATH_LEN,
+                    )
+
+
+class PublishConflictTests(unittest.TestCase):
+    def upload(self, temp_dir: str, piero: FakePiero):
+        cfg = build_test_config(temp_dir, "--piero-upload-enabled")
+        recorder = downloader.TwitchRecorder(cfg)
+        artifact = Path(temp_dir) / "artifact.mp4"
+        artifact.write_bytes(b"data")
+        pending_id = recorder.piero_pending_queue.add(
+            processed_file=str(artifact),
+            present_date="20260902",
+            stream_title="Titulo",
+            platform="twitch",
+        )
+        with patch.object(
+            downloader.subprocess, "run", side_effect=piero
+        ), patch.object(recorder, "notify_template") as notify, patch.object(
+            downloader.time, "sleep"
+        ) as sleep:
+            recorder.run_piero_upload(
+                artifact, "20260902", "Titulo", pending_id, "20260902_Titulo (1).mp4"
+            )
+        return recorder, notify, sleep
+
+    def test_another_video_with_that_name_is_kept_and_reported(self) -> None:
+        # Mismo tamaño y otra fecha: también es otro video.
+        for existing in ("999 1\n", "4 1\n"):
+            with self.subTest(existing=existing), TemporaryDirectory() as temp_dir:
+                piero = FakePiero(existing=existing)
+                recorder, notify, sleep = self.upload(temp_dir, piero)
+
+                sleep.assert_not_called()
+                notify.assert_called_once()
+                self.assertEqual(notify.call_args.args[0], "publish_name_conflict")
+                self.assertEqual(
+                    notify.call_args.kwargs["target_path"],
+                    "/archive/drive/2026/09 - SEPTIEMBRE/20260902_Titulo (1).mp4",
+                )
+                self.assertFalse(any("generate-vod-posters" in c[-1] for c in piero.calls))
+                self.assertEqual(recorder.piero_pending_queue.all(), {})
+
+    def test_a_failed_or_unreadable_check_counts_as_a_failed_attempt(self) -> None:
+        def ssh_down(cmd):
+            if cmd[-1].startswith("stat "):
+                raise subprocess.CalledProcessError(255, cmd)
+
+        for piero in (FakePiero(fail=ssh_down), FakePiero(existing="ruido")):
+            with self.subTest(piero=piero), TemporaryDirectory() as temp_dir:
+                recorder, notify, sleep = self.upload(temp_dir, piero)
+                self.assertEqual(sleep.call_count, 2)
+                notify.assert_called_once()
+                self.assertEqual(notify.call_args.args[0], "piero_upload_error")
+                self.assertEqual(len(recorder.piero_pending_queue.all()), 1)
+
+    def test_new_templates_match_the_built_in_text(self) -> None:
+        for name in ("publish_name_conflict", "state_file_damaged"):
+            path = MODULE_PATH.parent / "telegram_templates" / f"{name}.txt"
+            self.assertEqual(
+                path.read_text(encoding="utf-8").strip(),
+                downloader.DEFAULT_TELEGRAM_TEMPLATES[name],
+            )
 
 
 class PieroPendingUploadQueueTests(unittest.TestCase):

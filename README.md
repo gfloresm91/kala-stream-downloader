@@ -422,7 +422,7 @@ Log dedicado para esta subida (por defecto `logs/piero-upload.log`), separado de
 
 `PIERO_MANIFEST_PATH`
 
-Archivo JSON (por defecto `logs/piero-upload-manifest.json`) que numera partes correlativas por fecha+título+plataforma. Siempre se numera, incluida la primera parte (`20260902_Titulo (1).mp4` / `20260902_Titulo (1)_vk.mp4`); si el mismo título se repite el mismo día (por ejemplo, un corte y reconexión), la siguiente subida usa `(2)`, `(3)`, etc. antes del sufijo `_vk` si corresponde. El downloader no puede saber de antemano cuántas partes tendrá un directo, así que no genera el formato `(N-M)`; si lo quieres así, ajusta el nombre a mano una vez que sepas el total.
+Archivo JSON (por defecto `logs/piero-upload-manifest.json`) que numera partes correlativas por fecha+título+plataforma. Siempre se numera, incluida la primera parte (`20260902_Titulo (1).mp4` / `20260902_Titulo (1)_vk.mp4`); si el mismo título se repite el mismo día (por ejemplo, un corte y reconexión), la siguiente subida usa `(2)`, `(3)`, etc. antes del sufijo `_vk` si corresponde. El downloader no puede saber de antemano cuántas partes tendrá un directo, así que no genera el formato `(N-M)`; si lo quieres así, ajusta el nombre a mano una vez que sepas el total. Si el nombre ya está en uso en la carpeta de compresión, en OneDrive o en la cola de subidas, usa el número siguiente. Si el archivo se daña, se restaura la copia anterior (`.bak`) y llega el aviso `state_file_damaged`.
 
 `PIERO_PART_CONTINUATION_MINUTES`
 
@@ -439,6 +439,8 @@ Intentos totales (por defecto `3`) de `mkdir`+`rsync` a Piero antes de darse por
 Espera base (en segundos, por defecto `15`) entre reintentos de subida a Piero. El backoff es exponencial (`delay × 2^(intento-1)`): con los valores por defecto, 15s, 30s, ... antes de cada nuevo intento.
 
 Si un directo de VK queda grabado en varias partes por un corte de streamlink/CDN, [vk-vod-manual.py](vk-vod-manual.py) borra los artefactos de las partes malas y descarga el VOD completo directo desde VK como reemplazo (ver `TELEGRAM_NOTIFY_VK_MULTIPART` más abajo y el incidente del 17-sep-2026 en `docs/vk-multiplatform-recording-plan.md`).
+
+`fetch` se detiene antes de descargar si el nombre ya existe en la Mac, en OneDrive o en Piero; `--force` lo reemplaza. `cleanup` no baja el contador de partes, así que puede quedar un salto en la numeración.
 
 `PIERO_PENDING_QUEUE_PATH`
 

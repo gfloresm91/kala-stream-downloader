@@ -15,7 +15,7 @@ No es una librería ni un producto para terceros — es infraestructura personal
 | `kala-stream-download.py` | Todo el downloader: `TwitchRecorder`, `VkRecorder(TwitchRecorder)`, config, CLI, notificaciones, subida a Piero. Un solo archivo grande, ~2900 líneas. |
 | `cleanup-recorded.py` | Borra archivos viejos de `recorded/`/`processed/` (con soporte `--include-vk`). |
 | `upload-lives.sh` | Herramienta **manual** de rsync+portadas a Piero (predecesora de la subida automática integrada). Se mantiene para backfill/reprocesos puntuales. |
-| `vk-vod-manual.py` | Herramienta **manual** para recuperar un directo de VK grabado en varias partes (corte de streamlink/CDN): `cleanup` borra los artefactos de las partes malas (Upload, OneDrive, Piero, portadas, manifiesto) y `fetch <url-del-vod> <nombre>` descarga el VOD completo desde VK y repite el mismo pipeline (faststart, compresión condicional, OneDrive, Piero, portada). Ver incidente del 17-sep-2026 en el doc de VK. |
+| `vk-vod-manual.py` | Herramienta **manual** para recuperar un directo de VK grabado en varias partes (corte de streamlink/CDN): `cleanup` borra los artefactos de las partes malas (Upload, OneDrive, Piero y portadas; el contador de partes no baja) y `fetch <url-del-vod> <nombre>` descarga el VOD completo desde VK y repite el mismo pipeline (faststart, compresión condicional, OneDrive, Piero, portada). Ver incidente del 17-sep-2026 en el doc de VK. |
 | `test_vk_support.py` | Suite de tests del downloader principal (unittest, sin red real, todo mockeado). |
 | `test_vk_vod_manual.py` | Suite de tests de `vk-vod-manual.py` (mismo criterio: sin red/SSH real). |
 | `telegram_templates/*.txt` | Textos de notificaciones, editables sin tocar código. Ver sección de templates más abajo. |
@@ -46,7 +46,7 @@ main()
 
 - **Nunca imprimas ni pegues el contenido de `.env` en la conversación.** Contiene tokens reales (Twitch, Telegram). Si necesitas verificar algo, lee el archivo con la herramienta de lectura para tu propio análisis, pero no lo repitas al usuario salvo que pregunte por una variable puntual no sensible.
 - **Nunca edites `.env` sin que el usuario lo pida explícitamente.** Sí puedes (y debes) decirle exactamente qué variables cambiar.
-- Todo feature nuevo se agrega **opt-in con default que preserva el comportamiento anterior** (`_ENABLED=false`, umbral en `0` = desactivado, etc.). Es el patrón de cada feature de este repo (VK, agrupado por fecha, umbral de compresión, subida a Piero). Las únicas excepciones son tres ajustes que ya vienen activos y están registrados en la bitácora de VK: `PIERO_PART_CONTINUATION_MINUTES=10`, `PIERO_UPLOAD_RETRY_MAX=3` y `TELEGRAM_NOTIFY_VK_MULTIPART=true`. Una excepción nueva requiere el visto bueno del usuario y quedar registrada.
+- Todo feature nuevo se agrega **opt-in con default que preserva el comportamiento anterior** (`_ENABLED=false`, umbral en `0` = desactivado, etc.). Es el patrón de cada feature de este repo (VK, agrupado por fecha, umbral de compresión, subida a Piero). Las únicas excepciones son tres ajustes que ya vienen activos y están registrados en la bitácora de VK: `PIERO_PART_CONTINUATION_MINUTES=10`, `PIERO_UPLOAD_RETRY_MAX=3` y `TELEGRAM_NOTIFY_VK_MULTIPART=true`. También están siempre activas, por decisión del usuario del 25-dic-2026, las protecciones de [docs/designs/recuperacion-tras-caidas.md](docs/designs/recuperacion-tras-caidas.md) (salvo `RECORDING_RECOVERY_ENABLED`, de una fase pendiente). Una excepción nueva requiere el visto bueno del usuario y quedar registrada.
 - `.env` se carga una sola vez al arrancar (`load_dotenv()` en `main()`). **Cualquier cambio en `.env` requiere reiniciar el proceso** para tomar efecto — ver sección de despliegue.
 
 ## Cómo correr y probar
@@ -58,9 +58,11 @@ python3 -m py_compile kala-stream-download.py cleanup-recorded.py vk-vod-manual.
 python3 -m unittest -v test_vk_support.py test_vk_vod_manual.py
 ```
 
-136 tests al momento de escribir esto (112 del downloader + 24 de `vk-vod-manual.py`), cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
+154 tests al momento de escribir esto (127 del downloader + 27 de `vk-vod-manual.py`), cero red real, cero SSH real — todo con `unittest.mock`. Si agregas una feature, agrégale tests en el mismo estilo antes de darla por terminada.
 
 **Gotcha de test nuevo (25-sep-2026)**: si simulas un fallo de `subprocess.run` para el rsync a Piero, la subida ahora reintenta con `time.sleep()` real de por medio (backoff exponencial) — sin `patch.object(downloader.time, "sleep")` el test sigue pasando pero tarda ~45s de más por caso. Revisa `PieroUploadRetryTests` como referencia.
+
+**Subidas simuladas**: después del `rsync`, la subida ejecuta `stat` en Piero y compara tamaño y fecha con el archivo local. Usa `FakePiero` en `test_vk_support.py`, que ya responde a esa consulta; un `subprocess.run` simulado sin esa respuesta cuenta como fallo y entra en los reintentos.
 
 **Gotcha de test recurrente** (lo cometí dos veces en este proyecto): con `with TemporaryDirectory() as temp_dir:`, cualquier aserción que lea archivos (`.is_file()`, `.read_bytes()`, `.read_text()`) debe quedar **dentro** del bloque `with`. Fuera de él, el directorio ya se borró y la aserción falla con `FileNotFoundError` aunque la lógica de producción esté bien. Revisa la indentación con cuidado.
 
@@ -131,6 +133,17 @@ recorder = downloader.TwitchRecorder(cfg)   # usa VkRecorder(cfg) si el contenid
 recorder.run_piero_upload(Path("/ruta/al/archivo.mp4"), "YYYYMMDD", "Título del stream")
 ```
 
+**Si llegó el aviso `publish_name_conflict`**, en Piero ya hay otro video con ese nombre y el nuevo no se subió. Comprueba qué nombres hay en la carpeta de Piero y súbelo con uno libre, indicándolo completo (con `_vk` si es de VK):
+
+```python
+recorder.run_piero_upload(
+    Path("/ruta/al/archivo.mp4"), "YYYYMMDD", "Título del stream",
+    display_name="YYYYMMDD_Título del stream (3).mp4",
+)
+```
+
+Renombra igual la copia de OneDrive, para que los nombres coincidan. No uses `cleanup` con el nombre en conflicto: borraría el video ya publicado.
+
 **Cuidado real ya cometido**: usar `TwitchRecorder` para subir contenido de VK (o viceversa) no falla — sube igual, pero con la plataforma equivocada: sin sufijo `_vk`, y further, puede chocar con el contador de partes de la OTRA plataforma en el manifiesto si coinciden fecha+título (pasó el 13-sep-2026, terminó subiendo como `(2)` en vez de `_vk`). Verifica siempre qué clase corresponde antes de correrlo, y revisa `logs/piero-upload.log` después para confirmar el nombre final.
 
 Si compilar antes es necesario (archivo > `TWITCH_COMPRESS_MIN_SIZE_GB`), corre `HandBrakeCLI` a mano con el mismo preset (`Fast 1080p60.json`) antes del paso anterior, o encadénalo en el mismo script — el comprimido ya sale con faststart por el preset, no hace falta un paso extra para eso.
@@ -155,7 +168,8 @@ Cada evento tiene un `.txt` genérico (ej. `live.txt`) compartido por Twitch y V
 3. **Multi-parte**: el código no puede saber cuántas partes tendrá un directo cortado/reconectado. Solo automatiza `(N)` correlativo; el formato `(N-M)` con el total es ajuste manual del usuario.
 4. **Fallos de un paso no deben destruir el original**: compresión, archivado y subida a Piero solo *copian* — nunca mueven ni borran el `recorded_file`/`processed_file` salvo éxito explícito en modo `move`. Un fallo de portada en Piero no es un fallo de subida.
 5. **Todo feature nuevo, opt-in con default = comportamiento anterior** (excepciones registradas en "Config y `.env`").
-6. **JSON compartido entre procesos (`piero-upload-manifest.json`, `piero-pending-uploads.json`) siempre con `locked_json_file()`** (usa `fcntl.flock`, no solo `threading.Lock`) — el servicio automático y un script manual pueden tocarlo a la vez, como pasó el 13-sep-2026.
+6. **JSON compartido entre procesos (`piero-upload-manifest.json`, `piero-pending-uploads.json`) siempre con `locked_json_file()`** (usa `fcntl.flock`, no solo `threading.Lock`) — el servicio automático y un script manual pueden tocarlo a la vez, como pasó el 13-sep-2026. El bloqueo va en `<archivo>.lock` y `save()` reemplaza el archivo en un solo paso: nunca los escribas directamente. Un JSON dañado o vacío no equivale a `{}`: se conserva como `<archivo>.damaged-<fecha>` y llega el aviso `state_file_damaged`. El contador se restaura desde `.bak`; la cola empieza vacía.
+7. **Nunca reemplazar un video publicado**: la subida usa `rsync --ignore-existing` y después compara tamaño y fecha con el remoto. Si es otro video, no sube, avisa y no elige otro nombre. Solo reemplazan `vk-vod-manual.py fetch --force` y `upload-lives.sh`.
 
 ## EGM (Elephant-Goldfish Model)
 

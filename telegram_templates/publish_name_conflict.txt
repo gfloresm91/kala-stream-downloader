@@ -1,0 +1,4 @@
+No se publicó un video de {platform}: en {destination} ya existe otro con ese nombre.
+Nuevo: {artifact_path}
+Existente: {target_path}
+No uses cleanup con ese nombre: borraría el existente.

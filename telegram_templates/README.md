@@ -2,7 +2,7 @@
 
 Cada archivo `.txt` en esta carpeta controla el texto de una notificación de Telegram.
 
-Todos los eventos admiten `{platform}` (`twitch` o `vk`). Las notificaciones VK se controlan con `VK_NOTIFICATIONS_ENABLED` y están desactivadas por defecto, salvo `vk_multipart_detected.txt`, que solo depende de `TELEGRAM_NOTIFY_VK_MULTIPART`.
+Todos los eventos admiten `{platform}` (`twitch` o `vk`). Las notificaciones VK se controlan con `VK_NOTIFICATIONS_ENABLED` y están desactivadas por defecto. Hay tres excepciones: `vk_multipart_detected.txt`, que solo depende de `TELEGRAM_NOTIFY_VK_MULTIPART`, y `publish_name_conflict.txt` y `state_file_damaged.txt`, que solo dependen de `TELEGRAM_NOTIFY_ERRORS`.
 
 ## Público vs técnico (18-sep-2026)
 
@@ -12,7 +12,7 @@ Cada notificación se manda con una "audiencia": `archive_moved`/`archive_copied
 
 Cada evento tiene un template genérico (por ejemplo `live.txt`) que usan tanto Twitch como VK. Si quieres un texto distinto para VK sin tocar el de Twitch, crea un archivo con prefijo `vk_` (por ejemplo `vk_live.txt`): el script lo usa automáticamente en vez del genérico para ese evento, solo para VK. Si no existe el archivo `vk_*.txt`, sigue usando el genérico — no hace falta duplicar todos los templates, solo los que quieras personalizar.
 
-Esta carpeta ya trae un `vk_*.txt` por cada evento que VK puede disparar (editable de forma independiente a su versión Twitch). No se generaron para eventos exclusivos de Twitch (descarga de chat/VOD, `fatal_error`), porque VK nunca los dispara.
+Esta carpeta ya trae un `vk_*.txt` por cada evento que VK puede disparar (editable de forma independiente a su versión Twitch), salvo `publish_name_conflict` y `state_file_damaged`, cuyo texto ya indica la plataforma. No se generaron para eventos exclusivos de Twitch (descarga de chat/VOD, `fatal_error`), porque VK nunca los dispara.
 
 Los placeholders disponibles dependen de cada template. Se escriben entre llaves, por ejemplo:
 
@@ -54,6 +54,8 @@ Si necesitas escribir llaves literales en un mensaje, escápalas duplicándolas:
 | `fatal_error.txt` | Cuando ocurre un error fatal del script. | `{channel}`, `{details}` |
 | `piero_upload_done.txt` | Cuando la subida a Piero (rsync) termina correctamente. | `{platform}`, `{piero_file_name}`, `{piero_remote_dir}`, `{piero_public_url}` |
 | `piero_upload_error.txt` | Cuando falla la subida a Piero (no cuando solo falla la portada). | `{platform}`, `{artifact_name}`, `{details}` |
+| `publish_name_conflict.txt` | Cuando en Piero ya existe otro video con ese nombre. El nuevo no se sube y el existente no se toca. | `{platform}`, `{destination}`, `{artifact_path}`, `{target_path}` |
+| `state_file_damaged.txt` | Cuando se daña el contador de partes o la cola de subidas. | `{platform}`, `{state_file}`, `{damaged_file}`, `{result}` |
 | `piero_connectivity_error.txt` | Al iniciar, si `PIERO_UPLOAD_ENABLED=true` y el `ssh` de prueba a Piero falla. | `{details}` |
 | `vk_multipart_detected.txt` | Solo VK: cuando un directo quedó grabado en más de una parte (probable corte de streamlink/CDN) y no llegó una parte más dentro de la ventana de continuación. Requiere `PIERO_UPLOAD_ENABLED=true`. | `{channel}`, `{stream_title}`, `{parts_count}`, `{cleanup_command}`, `{fetch_command}` |
 
@@ -88,6 +90,8 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `fatal_error.txt` | `{channel}`, `{details}` |
 | `piero_upload_done.txt` | `{platform}`, `{piero_file_name}`, `{piero_public_url}` |
 | `piero_upload_error.txt` | `{platform}`, `{artifact_name}`, `{details}` |
+| `publish_name_conflict.txt` | `{platform}`, `{destination}`, `{artifact_path}`, `{target_path}` |
+| `state_file_damaged.txt` | `{state_file}`, `{damaged_file}`, `{result}` |
 | `piero_connectivity_error.txt` | `{details}` |
 | `vk_multipart_detected.txt` | `{stream_title}`, `{parts_count}`, `{cleanup_command}`, `{fetch_command}` |
 
@@ -99,12 +103,15 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `{archive_target}` | Ruta completa del archivo copiado o movido al destino de archivo. |
 | `{archive_target_name}` | Nombre del archivo copiado o movido al destino de archivo, sin ruta. |
 | `{artifact_name}` | Nombre del artefacto (comprimido o procesado) que se intentó subir a Piero, sin ruta. |
+| `{artifact_path}` | Ruta local del video que no se publicó. |
 | `{channel}` | Canal de Twitch o VK asociado al evento. |
 | `{cleanup_command}` | Comando `vk-vod-manual.py cleanup ...` ya armado con los nombres de todas las partes detectadas. |
 | `{chat_dir}` | Ruta completa de la carpeta donde se guardó el chat. |
 | `{chat_dir_name}` | Nombre de la carpeta donde se guardó el chat, sin ruta. |
 | `{compressed_target}` | Ruta completa del archivo comprimido generado por HandBrake. |
 | `{compressed_target_name}` | Nombre del archivo comprimido, sin ruta. |
+| `{damaged_file}` | Ruta donde se conservó la copia dañada de un archivo de estado. |
+| `{destination}` | Destino donde el nombre ya estaba ocupado, por ejemplo `Piero`. |
 | `{details}` | Detalle textual del error o condición reportada. |
 | `{fetch_command}` | Comando `vk-vod-manual.py fetch ...` ya armado con el nombre final deseado; falta pegar la URL del VOD. |
 | `{game_name}` | Categoría o juego informado por Twitch para el stream. |
@@ -120,9 +127,12 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `{quality}` | Calidad configurada para `streamlink`, por ejemplo `best` o `1080p60`. |
 | `{recorded_file}` | Ruta completa del archivo grabado base en `recorded/`. |
 | `{recorded_file_name}` | Nombre del archivo grabado base, sin ruta. |
+| `{result}` | Qué se hizo para reparar el archivo de estado. |
 | `{returncode}` | Código de salida de un comando externo. |
 | `{root_path}` | Ruta base configurada en `TWITCH_ROOT_PATH`. |
+| `{state_file}` | Ruta del archivo de estado que se dañó. |
 | `{stream_title}` | Título del stream informado por Twitch, sanitizado para uso local. |
+| `{target_path}` | Ruta del video que ya usaba ese nombre. |
 | `{vod_id}` | ID del VOD de Twitch. |
 | `{vod_target}` | Ruta completa del VOD descargado. |
 | `{vod_target_name}` | Nombre del VOD descargado, sin ruta. |

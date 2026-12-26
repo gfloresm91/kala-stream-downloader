@@ -29,6 +29,8 @@ from zoneinfo import ZoneInfo
 
 INVALID_FS_CHARS = '<>:"/\\|?*'
 MAX_PATH_LEN = 240
+# Sufijo temporal más largo que se agrega a un nombre de publicación.
+TEMP_SUFFIX_RESERVE = len(".compressing")
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_TELEGRAM_TEMPLATES_PATH = SCRIPT_DIR / "telegram_templates"
 SPANISH_MONTHS = (
@@ -76,65 +78,177 @@ def dated_archive_subfolder(present_date: str) -> Path:
     return Path(year) / f"{present_date[4:6]} - {SPANISH_MONTHS[month - 1]}"
 
 
-@contextmanager
-def locked_json_file(path: Path):
-    """Abre `path` bloqueado con `fcntl.flock` (exclusivo) durante todo el
-    ciclo lectura-modificación-escritura, para que dos PROCESOS distintos
-    (el servicio automático + un script manual, por ejemplo) nunca se pisen
-    escribiendo el mismo JSON a la vez. El `threading.Lock` de cada clase
-    sigue haciendo falta aparte: protege threads dentro de un mismo proceso,
-    algo que `flock` no cubre (un proceso puede tomar su propio lock varias
-    veces sin bloquearse a sí mismo)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield handle
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+class StateFileDamaged(RuntimeError):
+    """Un JSON de estado existe pero no se puede interpretar. Nunca equivale a
+    vacío: tratarlo así reiniciaba en silencio la numeración de partes."""
+
+    def __init__(self, path: Path, reason: object) -> None:
+        super().__init__(f"Archivo de estado dañado: {path} ({reason})")
+        self.path = path
 
 
-def _read_locked(handle) -> dict:
-    handle.seek(0)
-    content = handle.read()
-    if not content:
+def _read_state_file(path: Path) -> dict:
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError:
         return {}
     try:
-        return json.loads(content)
-    except json.JSONDecodeError:
-        return {}
+        data = json.loads(content)
+    except ValueError as exc:
+        raise StateFileDamaged(path, exc) from exc
+    if not isinstance(data, dict):
+        raise StateFileDamaged(path, "no contiene un objeto JSON")
+    return data
 
 
-def _write_locked(handle, data: dict) -> None:
-    handle.seek(0)
-    handle.truncate()
-    handle.write(json.dumps(data, indent=2, sort_keys=True))
-    handle.flush()
+class LockedJson:
+    """Contenido de un JSON de estado mientras se tiene su bloqueo."""
+
+    def __init__(self, path: Path, backup: bool) -> None:
+        self.path = path
+        self._backup = backup
+        self.data: dict = {}
+
+    def save(self) -> None:
+        # Archivo completo aparte y cambio en un solo paso: un corte deja el
+        # contenido viejo o el nuevo, nunca uno parcial.
+        temp_path = Path(f"{self.path}.tmp")
+        with temp_path.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(self.data, indent=2, sort_keys=True))
+            handle.flush()
+            os.fsync(handle.fileno())
+        if self._backup and self.path.exists():
+            shutil.copy2(self.path, f"{self.path}.bak")
+        os.replace(temp_path, self.path)
 
 
-class PieroUploadManifest:
+@contextmanager
+def locked_json_file(
+    path: Path,
+    backup: bool = False,
+    repair: Optional[Callable[[LockedJson], None]] = None,
+):
+    """Entrega el contenido de `path` bloqueado con `fcntl.flock` (exclusivo)
+    durante todo el ciclo lectura-modificación-escritura, para que dos PROCESOS
+    distintos (el servicio automático + un script manual, por ejemplo) nunca se
+    pisen escribiendo el mismo JSON a la vez. El `threading.Lock` de cada clase
+    protege aparte a los threads de un mismo proceso.
+
+    El bloqueo va en `<path>.lock` porque `save()` sustituye el propio `path`.
+    Si está dañado, `repair` lo repara bajo el mismo bloqueo; sin `repair` se
+    lanza `StateFileDamaged` y el archivo no se toca."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with Path(f"{path}.lock").open("a") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            state = LockedJson(path, backup)
+            try:
+                state.data = _read_state_file(path)
+            except StateFileDamaged as exc:
+                if repair is None:
+                    raise
+                logging.error("%s", exc)
+                repair(state)
+            yield state
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+
+def _set_aside_damaged_file(path: Path) -> Path:
+    base = f"{path}.damaged-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    target = Path(base)
+    counter = 1
+    while target.exists():
+        target = Path(f"{base}-{counter}")
+        counter += 1
+    os.replace(path, target)
+    return target
+
+
+# (archivo de estado, copia dañada conservada, resultado de la reparación)
+DamagedCallback = Callable[[Path, Path, str], None]
+
+
+class _RepairableStateFile:
+    """Base de los JSON de estado: avisa de una reparación después de soltar
+    los bloqueos, para que un aviso lento o fallido no los retenga."""
+
+    _lock: threading.Lock
+    _backup = False
+
+    def __init__(self, path: Path, on_damaged: Optional[DamagedCallback] = None) -> None:
+        self.path = path
+        self._on_damaged = on_damaged
+
+    def _repair_state(self, state: LockedJson) -> str:
+        raise NotImplementedError
+
+    @contextmanager
+    def _open(self, repair: bool = True):
+        repaired: list[tuple[Path, str]] = []
+
+        def do_repair(state: LockedJson) -> None:
+            damaged_path = _set_aside_damaged_file(state.path)
+            result = self._repair_state(state)
+            state.save()
+            logging.error("Copia dañada conservada en %s. %s", damaged_path, result)
+            repaired.append((damaged_path, result))
+
+        try:
+            with self._lock, locked_json_file(
+                self.path, backup=self._backup, repair=do_repair if repair else None
+            ) as state:
+                yield state
+        finally:
+            if self._on_damaged:
+                for damaged_path, result in repaired:
+                    try:
+                        self._on_damaged(self.path, damaged_path, result)
+                    except Exception as exc:
+                        logging.exception("No se pudo avisar del archivo dañado: %s", exc)
+
+
+class PieroUploadManifest(_RepairableStateFile):
     """Contador persistente de partes por (fecha, título, plataforma).
 
     Solo numera hacia adelante y siempre numera, incluida la primera parte:
     " (1)", " (2)"... No renombra subidas anteriores ya hechas a Piero — ver la sección de
     nomenclatura en docs/vk-multiplatform-recording-plan.md.
+
+    Si se daña, se restaura `.bak`, que puede ir una parte atrás.
     """
 
     _lock = threading.Lock()
+    _backup = True
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
+    def _repair_state(self, state: LockedJson) -> str:
+        backup_path = Path(f"{self.path}.bak")
+        try:
+            if backup_path.exists():
+                state.data = _read_state_file(backup_path)
+                return "Se restauró la copia anterior del contador de partes"
+        except (StateFileDamaged, OSError) as exc:
+            logging.error("La copia del contador tampoco sirve: %s", exc)
+        state.data = {}
+        return "No había una copia válida; el contador de partes empieza de cero"
 
     def next_part_number(self, key: str) -> int:
-        with self._lock, locked_json_file(self.path) as handle:
-            counts = _read_locked(handle)
-            count = counts.get(key, 0) + 1
-            counts[key] = count
-            _write_locked(handle, counts)
+        with self._open() as state:
+            count = state.data.get(key, 0) + 1
+            state.data[key] = count
+            state.save()
+            return count
+
+    def register_part(self, key: str, part_number: int) -> int:
+        """Anota una parte numerada a mano, sin bajar nunca el contador."""
+        with self._open() as state:
+            count = max(state.data.get(key, 0), part_number)
+            state.data[key] = count
+            state.save()
             return count
 
 
-class PieroPendingUploadQueue:
+class PieroPendingUploadQueue(_RepairableStateFile):
     """Registro de subidas a Piero en curso, para recuperarlas si el proceso
     se reinicia mientras una compresión (u otra tarea) todavía está corriendo
     y el hilo que iba a disparar la subida se pierde con el proceso viejo.
@@ -142,12 +256,31 @@ class PieroPendingUploadQueue:
     Cada entrada se agrega justo antes de arrancar la compresión/espera, y se
     quita recién cuando la subida termina con éxito — así, si el proceso
     muere en el medio, la entrada queda y se retoma al reiniciar.
+
+    Solo el downloader la repara (`repair=True`). No tiene `.bak`: restaurarlo
+    podría devolver una entrada ya retirada.
     """
 
     _lock = threading.Lock()
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
+    def __init__(
+        self,
+        path: Path,
+        *,
+        repair: bool = False,
+        on_damaged: Optional[DamagedCallback] = None,
+    ) -> None:
+        super().__init__(path, on_damaged)
+        self._repair = repair
+        self.was_damaged = False
+
+    def _repair_state(self, state: LockedJson) -> str:
+        self.was_damaged = True
+        state.data = {}
+        return (
+            "La cola de trabajo empieza vacía; revisa a mano si quedó "
+            "algún video sin subir"
+        )
 
     def add(
         self,
@@ -159,27 +292,45 @@ class PieroPendingUploadQueue:
         display_name: Optional[str] = None,
     ) -> str:
         entry_id = uuid.uuid4().hex
-        with self._lock, locked_json_file(self.path) as handle:
-            entries = _read_locked(handle)
-            entries[entry_id] = {
+        with self._open(self._repair) as state:
+            state.data[entry_id] = {
                 "processed_file": processed_file,
                 "present_date": present_date,
                 "stream_title": stream_title,
                 "platform": platform,
                 "display_name": display_name,
             }
-            _write_locked(handle, entries)
+            state.save()
         return entry_id
 
     def remove(self, entry_id: str) -> None:
-        with self._lock, locked_json_file(self.path) as handle:
-            entries = _read_locked(handle)
-            entries.pop(entry_id, None)
-            _write_locked(handle, entries)
+        with self._open(self._repair) as state:
+            if state.data.pop(entry_id, None) is not None:
+                state.save()
 
     def all(self) -> dict:
-        with self._lock, locked_json_file(self.path) as handle:
-            return _read_locked(handle)
+        with self._open(self._repair) as state:
+            return state.data
+
+
+class PublishNameConflict(RuntimeError):
+    """El nombre de publicación ya pertenece a otro video."""
+
+    def __init__(self, target_path: str) -> None:
+        super().__init__(f"Ya existe otro video con ese nombre: {target_path}")
+        self.target_path = target_path
+
+
+def remote_stat_command(remote_path: str) -> str:
+    return f"stat -c '%s %Y' {shlex.quote(remote_path)}"
+
+
+def matches_remote_stat(local_path: Path, stat_output: str) -> bool:
+    """Compara tamaño y fecha: `rsync --ignore-existing` termina sin error
+    aunque no haya copiado nada, y `rsync -a` conserva la fecha."""
+    remote_size, remote_mtime = (int(value) for value in stat_output.split())
+    local = local_path.stat()
+    return (local.st_size, int(local.st_mtime)) == (remote_size, remote_mtime)
 
 
 def get_piero_logger(log_path: Path) -> logging.Logger:
@@ -197,14 +348,23 @@ def get_piero_logger(log_path: Path) -> logging.Logger:
 
 
 def piero_display_name(
-    present_date: str, stream_title: str, platform: str, part_number: int
+    present_date: str,
+    stream_title: str,
+    platform: str,
+    part_number: int,
+    max_length: Optional[int] = None,
 ) -> str:
     base = sanitize_name(f"{present_date}_{stream_title}")
     # Siempre se numera, incluida la primera parte — decisión confirmada el
     # 13-sep-2026 para que el criterio sea uniforme sin caso especial.
     part_suffix = f" ({part_number})"
     platform_suffix = "_vk" if platform == "vk" else ""
-    return f"{base}{part_suffix}{platform_suffix}.mp4"
+    ending = f"{part_suffix}{platform_suffix}.mp4"
+    if max_length is not None and len(base) + len(ending) > max_length:
+        # Se recorta el título, nunca el número ni la fecha.
+        keep = max(max_length - len(ending), len("YYYYMMDD_") + 1)
+        base = base[:keep].rstrip(" ._-")
+    return f"{base}{ending}"
 
 
 def piero_public_url(base_url: str, present_date: str, display_name: str) -> str:
@@ -333,6 +493,17 @@ DEFAULT_TELEGRAM_TEMPLATES = {
         "Error subiendo a Piero.\n"
         "Archivo: {artifact_name}\n"
         "Detalle: {details}"
+    ),
+    "publish_name_conflict": (
+        "No se publicó un video de {platform}: en {destination} ya existe otro con ese nombre.\n"
+        "Nuevo: {artifact_path}\n"
+        "Existente: {target_path}\n"
+        "No uses cleanup con ese nombre: borraría el existente."
+    ),
+    "state_file_damaged": (
+        "Se dañó {state_file}.\n"
+        "Copia conservada: {damaged_file}\n"
+        "Resultado: {result}."
     ),
     "piero_connectivity_error": (
         "No se pudo conectar a Piero al iniciar.\n"
@@ -554,8 +725,14 @@ class TwitchRecorder:
 
         self.recorded_root = self.cfg.root_path / "recorded" / self.cfg.username
         self.processed_root = self.cfg.root_path / "processed" / self.cfg.username
-        self.piero_manifest = PieroUploadManifest(cfg.piero_manifest_path)
-        self.piero_pending_queue = PieroPendingUploadQueue(cfg.piero_pending_queue_path)
+        self.piero_manifest = PieroUploadManifest(
+            cfg.piero_manifest_path, on_damaged=self._notify_state_file_damaged
+        )
+        self.piero_pending_queue = PieroPendingUploadQueue(
+            cfg.piero_pending_queue_path,
+            repair=True,
+            on_damaged=self._notify_state_file_damaged,
+        )
         self._last_recorded_session: Optional[dict] = None
         self.currently_recording_title: Optional[str] = None
         self._last_offline_log_at: Optional[float] = None
@@ -671,6 +848,26 @@ class TwitchRecorder:
             template_name, platform=self.platform, **values
         )
         self.notify(message, errors_only=errors_only, audience=audience, notifier=notifier)
+
+    def notify_publishing_problem(self, template_name: str, **values: object) -> None:
+        """Aviso técnico que llega aunque VK_NOTIFICATIONS_ENABLED=false: sin
+        él, un video sin publicar pasaría inadvertido."""
+        self.notify_template(
+            template_name,
+            errors_only=True,
+            notifier=getattr(self, "_multipart_alert_notifier", None),
+            **values,
+        )
+
+    def _notify_state_file_damaged(
+        self, state_file: Path, damaged_file: Path, result: str
+    ) -> None:
+        self.notify_publishing_problem(
+            "state_file_damaged",
+            state_file=state_file,
+            damaged_file=damaged_file,
+            result=result,
+        )
 
     def log_telegram_templates_path(self) -> None:
         if not self.cfg.telegram_templates_path:
@@ -1060,7 +1257,9 @@ class TwitchRecorder:
 
         clean_name = None
         if self.cfg.piero_upload_enabled or self.cfg.clean_artifact_names:
-            clean_name = self.build_piero_display_name(numbering_date, piero_stream_title)
+            clean_name = self.build_piero_display_name(
+                numbering_date, piero_stream_title, archive_date=present_date
+            )
 
         # Nombres realmente reservados, no un conteo: si el mismo título vuelve
         # el mismo día fuera de la ventana de continuación, la sesión nueva
@@ -1672,11 +1871,53 @@ class TwitchRecorder:
                 errors_only=True,
             )
 
-    def build_piero_display_name(self, present_date: str, stream_title: str) -> str:
+    def _clean_name_folders(self, archive_date: str) -> list[Path]:
+        """Carpetas locales donde se usa el nombre de publicación. Sin
+        TWITCH_CLEAN_ARTIFACT_NAMES esas copias llevan un nombre interno."""
+        if not self.cfg.clean_artifact_names:
+            return []
+        folders = []
+        if self.cfg.compress_processed_enabled and self.cfg.compress_processed_path:
+            folders.append(self.cfg.compress_processed_path.expanduser().resolve())
+        if self.cfg.archive_processed_enabled and self.cfg.archive_processed_path:
+            archive_root = self.cfg.archive_processed_path.expanduser().resolve()
+            if self.cfg.archive_group_by_date:
+                archive_root = archive_root / dated_archive_subfolder(archive_date)
+            folders.append(archive_root)
+        return folders
+
+    def _is_publish_name_taken(self, display_name: str, folders: list[Path]) -> bool:
+        try:
+            return any((folder / display_name).exists() for folder in folders) or any(
+                entry.get("display_name") == display_name
+                for entry in self.piero_pending_queue.all().values()
+            )
+        except OSError as exc:
+            # Perder la grabación sería peor: la subida no reemplaza videos.
+            logging.warning("No se pudo comprobar si '%s' está libre: %s", display_name, exc)
+            return False
+
+    def build_piero_display_name(
+        self, present_date: str, stream_title: str, archive_date: Optional[str] = None
+    ) -> str:
+        """Reserva el siguiente número cuyo nombre esté libre en la Mac, en
+        OneDrive y en la cola. `archive_date` ubica la carpeta de OneDrive, que
+        difiere de `present_date` si la parte continúa tras la medianoche."""
         sanitized_title = sanitize_name(stream_title)
         key = f"{present_date}|{sanitized_title}|{self.platform}"
-        part_number = self.piero_manifest.next_part_number(key)
-        return piero_display_name(present_date, stream_title, self.platform, part_number)
+        folders = self._clean_name_folders(archive_date or present_date)
+        max_length = min(
+            (MAX_PATH_LEN - 1 - TEMP_SUFFIX_RESERVE - len(f"{folder}/") for folder in folders),
+            default=None,
+        )
+        while True:
+            part_number = self.piero_manifest.next_part_number(key)
+            display_name = piero_display_name(
+                present_date, stream_title, self.platform, part_number, max_length
+            )
+            if not self._is_publish_name_taken(display_name, folders):
+                return display_name
+            logging.warning("El nombre '%s' ya está en uso; se prueba el siguiente.", display_name)
 
     def _schedule_multipart_check(
         self, *, date_prefix: str, title: str, part_names: list[str], ended_at: datetime
@@ -1767,6 +2008,16 @@ class TwitchRecorder:
             )
             if pending_id is not None:
                 self.piero_pending_queue.remove(pending_id)
+        except PublishNameConflict as exc:
+            logger.error("No se subió %s. %s", artifact_path, exc)
+            self.notify_publishing_problem(
+                "publish_name_conflict",
+                destination="Piero",
+                artifact_path=artifact_path,
+                target_path=exc.target_path,
+            )
+            if pending_id is not None:
+                self.piero_pending_queue.remove(pending_id)
         except Exception as exc:
             logger.exception("Error subiendo a Piero: %s", exc)
             self.notify_template(
@@ -1792,9 +2043,13 @@ class TwitchRecorder:
         21 y 24-sep-2026: "Connection ... closed by remote host" / "Broken
         pipe" en medio de una subida, con el túnel reconectando solo segundos
         después).
+
+        `--ignore-existing` no reemplaza un video ya publicado, pero también
+        termina sin error al omitirlo: por eso se compara el remoto después.
         """
+        remote_target = f"{remote_dir}/{display_name}"
         attempts = max(1, self.cfg.piero_upload_retry_max)
-        last_exc: Optional[subprocess.CalledProcessError] = None
+        last_exc: Optional[Exception] = None
 
         for attempt in range(1, attempts + 1):
             try:
@@ -1812,13 +2067,22 @@ class TwitchRecorder:
                         "-avh",
                         "--partial",
                         "--partial-dir=.rsync-partial",
+                        "--ignore-existing",
                         str(artifact_path),
-                        f"{self.cfg.piero_ssh_alias}:{remote_dir}/{display_name}",
+                        f"{self.cfg.piero_ssh_alias}:{remote_target}",
                     ],
                     check=True,
                 )
+                remote_stat = subprocess.run(
+                    ["ssh", self.cfg.piero_ssh_alias, remote_stat_command(remote_target)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                if not matches_remote_stat(artifact_path, remote_stat.stdout):
+                    raise PublishNameConflict(remote_target)
                 return
-            except subprocess.CalledProcessError as exc:
+            except (subprocess.CalledProcessError, ValueError) as exc:
                 last_exc = exc
                 if attempt >= attempts:
                     break

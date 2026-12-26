@@ -171,6 +171,7 @@
 
 *   **Corregidos en el código, con tests:** D4, D7, D19, D20 y D25. En D7 se eliminó la causa del crecimiento, pero no hay rotación y el log existente no se tocó.
 *   **Corregidos en la documentación:** D1, D5, D9, D10, D16, D17, D18, D23, D24 y D26.
-*   **Pendientes de diseño con EGM:** D2, D3, D6, D11 y D21.
+*   **Corregidos el 26-dic-2026, con tests:** D2 y D6, en la fase 1 de [recuperacion-tras-caidas.md](docs/designs/recuperacion-tras-caidas.md).
+*   **Diseño aprobado, sin implementar:** D3 y D11 (fase 2) y D21 (fase 4).
 *   **Pendientes de decisión:** D12, D13 y D22.
 *   **Para más adelante:** D8, D14 y D15.

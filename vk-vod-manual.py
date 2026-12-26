@@ -217,21 +217,29 @@ def compress_if_needed(cfg: dict, fixed_path: Path, final_path: Path) -> None:
         fixed_path.unlink(missing_ok=True)
 
 
+def onedrive_video_path(cfg: dict, name: str) -> Path:
+    return cfg["archive_path"] / dated_subfolder(name) / f"{name}.mp4"
+
+
+def remote_video_path(cfg: dict, name: str) -> str:
+    return f"{cfg['piero_remote_base_path']}/{dated_subfolder(name).as_posix()}/{name}.mp4"
+
+
 def copy_to_onedrive(cfg: dict, final_path: Path, name: str) -> Optional[Path]:
     if not cfg["archive_path"]:
         logging.warning("TWITCH_ARCHIVE_PROCESSED_PATH no está configurado; se omite OneDrive.")
         return None
 
-    target_dir = cfg["archive_path"] / dated_subfolder(name)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / f"{name}.mp4"
+    target = onedrive_video_path(cfg, name)
+    target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(final_path, target)
     logging.info("Copiado a OneDrive: %s", target)
     return target
 
 
-def upload_to_piero(cfg: dict, final_path: Path, name: str) -> str:
-    remote_dir = f"{cfg['piero_remote_base_path']}/{dated_subfolder(name).as_posix()}"
+def upload_to_piero(cfg: dict, final_path: Path, name: str, *, force: bool = False) -> str:
+    remote_video = remote_video_path(cfg, name)
+    remote_dir = remote_video.rpartition("/")[0]
     run_ssh(cfg, f"mkdir -p {shlex.quote(remote_dir)}", check=True)
 
     rsync_cmd = [
@@ -239,12 +247,33 @@ def upload_to_piero(cfg: dict, final_path: Path, name: str) -> str:
         "-avhs",
         "--partial",
         "--partial-dir=.rsync-partial",
+        *([] if force else ["--ignore-existing"]),
         str(final_path),
         f"{cfg['piero_ssh_alias']}:{remote_dir}/",
     ]
     run(rsync_cmd, check=True)
 
-    remote_video = f"{remote_dir}/{name}.mp4"
+    if not force:
+        # --ignore-existing también termina sin error si no copió nada.
+        result = run_ssh(
+            cfg,
+            downloader.remote_stat_command(remote_video),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        try:
+            is_same_video = downloader.matches_remote_stat(final_path, result.stdout)
+        except ValueError as exc:
+            raise ManualToolError(
+                f"No se pudo comprobar la subida a Piero de {remote_video}: {exc}"
+            ) from exc
+        if not is_same_video:
+            raise ManualToolError(
+                f"En Piero ya existe otro video con ese nombre: {remote_video}. "
+                f"No se reemplazó. El nuevo quedó en {final_path}."
+            )
+
     logging.info("Subido a Piero: %s", remote_video)
     return remote_video
 
@@ -278,13 +307,9 @@ def register_in_manifest(cfg: dict, name: str) -> None:
     key = f"{date_prefix}|{sanitized_title}|vk"
 
     manifest = downloader.PieroUploadManifest(cfg["piero_manifest_path"])
-    with manifest._lock, downloader.locked_json_file(manifest.path) as handle:
-        counts = downloader._read_locked(handle)
-        current = counts.get(key, 0)
-        counts[key] = max(current, part_number)
-        downloader._write_locked(handle, counts)
-
-    logging.info("Manifiesto actualizado: %s -> %s", key, counts[key])
+    logging.info(
+        "Manifiesto actualizado: %s -> %s", key, manifest.register_part(key, part_number)
+    )
 
 
 def cmd_fetch(args: argparse.Namespace, cfg: dict) -> None:
@@ -300,6 +325,17 @@ def cmd_fetch(args: argparse.Namespace, cfg: dict) -> None:
 
     if final_path.exists() and not args.force:
         raise ManualToolError(f"Ya existe {final_path}. Usa --force para sobreescribir.")
+    if not args.force:
+        if cfg["archive_path"] and onedrive_video_path(cfg, name).exists():
+            raise ManualToolError(
+                f"Ya existe en OneDrive: {onedrive_video_path(cfg, name)}. "
+                "Usa --force para reemplazarlo."
+            )
+        if remote_path_exists(cfg, remote_video_path(cfg, name)):
+            raise ManualToolError(
+                f"Ya existe en Piero: {remote_video_path(cfg, name)}. "
+                "Usa --force para reemplazarlo."
+            )
 
     # raw_path solo existe si una descarga anterior terminó completa: mientras
     # baja se llama .part, así un corte nunca se confunde con un VOD entero.
@@ -328,7 +364,7 @@ def cmd_fetch(args: argparse.Namespace, cfg: dict) -> None:
     compress_if_needed(cfg, fixed_path, final_path)
 
     copy_to_onedrive(cfg, final_path, name)
-    remote_video = upload_to_piero(cfg, final_path, name)
+    remote_video = upload_to_piero(cfg, final_path, name, force=args.force)
     generate_poster(cfg, remote_video)
 
     if args.register_manifest:
@@ -375,6 +411,12 @@ def kill_processes(matches: list[tuple[int, str]]) -> None:
 
 def remote_path_exists(cfg: dict, remote_path: str) -> bool:
     result = run_ssh(cfg, f"test -e {shlex.quote(remote_path)}")
+    if result.returncode not in (0, 1):
+        # `test` solo devuelve 0 o 1; otro código es un fallo de SSH, no un
+        # "no existe".
+        raise ManualToolError(
+            f"No se pudo consultar Piero (código {result.returncode}). No se cambió nada en Piero."
+        )
     return result.returncode == 0
 
 
@@ -401,9 +443,9 @@ def cmd_cleanup(args: argparse.Namespace, cfg: dict) -> None:
         upload_mp4 = cfg["upload_dir"] / f"{name}.mp4" if cfg["upload_dir"] else None
         upload_log = cfg["upload_dir"] / f"{name}.handbrake.log" if cfg["upload_dir"] else None
         onedrive_mp4 = (
-            cfg["archive_path"] / subfolder / f"{name}.mp4" if cfg["archive_path"] else None
+            onedrive_video_path(cfg, name) if cfg["archive_path"] else None
         )
-        remote_video = f"{cfg['piero_remote_base_path']}/{subfolder.as_posix()}/{name}.mp4"
+        remote_video = remote_video_path(cfg, name)
         remote_poster_prefix = f"{cfg['piero_remote_base_path']}/posters/{subfolder.as_posix()}/{name}"
 
         for candidate in (upload_mp4, upload_log, onedrive_mp4):
@@ -438,33 +480,10 @@ def cmd_cleanup(args: argparse.Namespace, cfg: dict) -> None:
     if remote_cmd_parts:
         run_ssh(cfg, " ; ".join(remote_cmd_parts))
 
-    remove_pending_and_manifest_entries(cfg, names)
-
     print(
         "\nListo. Revisa tambien el catalogo web (resubidos.lolweapon.com) por si "
         "ya habia indexado alguno de estos archivos — eso no lo maneja este script."
     )
-
-
-def remove_pending_and_manifest_entries(cfg: dict, names: list[str]) -> None:
-    for name in names:
-        rest = NAME_PATTERN.match(name)["rest"]
-        match = PART_SUFFIX_PATTERN.match(rest)
-        if not match or not match["vk"]:
-            continue
-
-        date_prefix = NAME_PATTERN.match(name)["date"]
-        title = downloader.sanitize_name(match["title"])
-        part_number = int(match["part"])
-        key = f"{date_prefix}|{title}|vk"
-
-        manifest = downloader.PieroUploadManifest(cfg["piero_manifest_path"])
-        with manifest._lock, downloader.locked_json_file(manifest.path) as handle:
-            counts = downloader._read_locked(handle)
-            if counts.get(key) == part_number:
-                del counts[key]
-                downloader._write_locked(handle, counts)
-                logging.info("Manifiesto: se quito la clave %s", key)
 
 
 # --- CLI --------------------------------------------------------------
@@ -517,6 +536,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     except ManualToolError as exc:
         logging.error(str(exc))
+        return 1
+    except downloader.StateFileDamaged as exc:
+        logging.error(
+            "%s. Reinicia el servicio cuando no haya nada en curso para que lo repare, "
+            "y repite el comando.",
+            exc,
+        )
         return 1
     except subprocess.CalledProcessError as exc:
         logging.error("Comando externo fallo: %s", exc)

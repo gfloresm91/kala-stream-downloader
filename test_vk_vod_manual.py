@@ -107,44 +107,6 @@ class ManifestRegistrationTests(unittest.TestCase):
         self.assertEqual(data, {})
 
 
-class RemovePendingAndManifestEntriesTests(unittest.TestCase):
-    def test_removes_key_only_when_part_matches_exactly(self) -> None:
-        with TemporaryDirectory() as temp_dir:
-            cfg = build_cfg(temp_dir)
-            cfg["piero_manifest_path"].write_text(
-                json.dumps(
-                    {
-                        "20260917|HAN ESCUCHADO HABLAR DEL ANIME|vk": 5,
-                        "20260916|OTRO TITULO|vk": 2,
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            tool.remove_pending_and_manifest_entries(
-                cfg, ["20260917_HAN ESCUCHADO HABLAR DEL ANIME (5)_vk"]
-            )
-
-            data = json.loads(cfg["piero_manifest_path"].read_text(encoding="utf-8"))
-        self.assertNotIn("20260917|HAN ESCUCHADO HABLAR DEL ANIME|vk", data)
-        self.assertEqual(data["20260916|OTRO TITULO|vk"], 2)
-
-    def test_leaves_key_when_part_does_not_match_the_current_counter(self) -> None:
-        with TemporaryDirectory() as temp_dir:
-            cfg = build_cfg(temp_dir)
-            cfg["piero_manifest_path"].write_text(
-                json.dumps({"20260917|HAN ESCUCHADO HABLAR DEL ANIME|vk": 5}),
-                encoding="utf-8",
-            )
-
-            tool.remove_pending_and_manifest_entries(
-                cfg, ["20260917_HAN ESCUCHADO HABLAR DEL ANIME (2)_vk"]
-            )
-
-            data = json.loads(cfg["piero_manifest_path"].read_text(encoding="utf-8"))
-        self.assertEqual(data["20260917|HAN ESCUCHADO HABLAR DEL ANIME|vk"], 5)
-
-
 class DownloadVodTests(unittest.TestCase):
     def test_raises_when_streamlink_exits_nonzero(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -317,7 +279,8 @@ class CmdCleanupTests(unittest.TestCase):
                 self.assertFalse(poster_file.exists(), msg=str(poster_file))
             self.assertTrue(unrelated_poster.exists())
             self.assertEqual(len(ssh_calls), 1)
-            self.assertNotIn("20260917|HAN ESCUCHADO HABLAR DEL ANIME|vk", manifest)
+            # El contador no baja: la siguiente parte nunca repite el número.
+            self.assertEqual(manifest, {"20260917|HAN ESCUCHADO HABLAR DEL ANIME|vk": 3})
 
     def test_asks_to_kill_related_processes_before_deleting(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -338,13 +301,30 @@ class CmdCleanupTests(unittest.TestCase):
         kill_processes.assert_not_called()
 
 
+class DamagedStateFileTests(unittest.TestCase):
+    def test_main_explains_how_to_recover(self) -> None:
+        error = tool.downloader.StateFileDamaged(Path("pending.json"), "vacío")
+        with patch.object(tool, "load_dotenv"), patch.object(
+            tool, "load_runtime_config"
+        ), patch.object(tool, "cmd_cleanup", side_effect=error), self.assertLogs(
+            level="ERROR"
+        ) as logs:
+            self.assertEqual(tool.main(["cleanup", "20260917_Titulo (1)_vk"]), 1)
+        self.assertIn("Reinicia el servicio", logs.output[0])
+
+
 class CmdFetchTests(unittest.TestCase):
-    def run_fetch(self, temp_dir: str, *, size_bytes: int, extra_cfg: dict | None = None):
+    def run_fetch(
+        self, temp_dir: str, *, size_bytes: int, extra_cfg: dict | None = None,
+        extra_args: tuple = (), remote_stat: str | None = None, before=None,
+    ):
         cfg = build_cfg(temp_dir, **(extra_cfg or {}))
         name = "20260917_HAN ESCUCHADO HABLAR DEL ANIME (1)_vk"
         args = tool.build_parser().parse_args(
-            ["fetch", "https://live.vkvideo.ru/redbreake/record/abc", name]
+            ["fetch", "https://live.vkvideo.ru/redbreake/record/abc", name, *extra_args]
         )
+        if before:
+            before(cfg, name)
 
         def fake_streamlink_download(cfg_, vod_url, raw_path):
             raw_path.parent.mkdir(parents=True, exist_ok=True)
@@ -357,7 +337,13 @@ class CmdFetchTests(unittest.TestCase):
 
         def fake_run_ssh(cfg_, remote_cmd, **kwargs):
             ssh_calls.append(remote_cmd)
-            return CompletedProcess([], 0)
+            if remote_cmd.startswith("test -e"):
+                return CompletedProcess([], 1)
+            stdout = ""
+            if remote_cmd.startswith("stat "):
+                info = (cfg["upload_dir"] / f"{name}.mp4").stat()
+                stdout = remote_stat or f"{info.st_size} {int(info.st_mtime)}\n"
+            return CompletedProcess([], 0, stdout=stdout)
 
         rsync_calls = []
 
@@ -398,6 +384,49 @@ class CmdFetchTests(unittest.TestCase):
         self.assertTrue(any("mkdir -p" in c for c in ssh_calls))
         self.assertTrue(any("generate-vod-posters.py" in c for c in ssh_calls))
 
+    def test_fetch_only_replaces_in_piero_with_force(self) -> None:
+        for extra_args, protected in (((), True), (("--force",), False)):
+            with self.subTest(extra_args=extra_args), TemporaryDirectory() as temp_dir:
+                *_, rsync_calls, _ = self.run_fetch(
+                    temp_dir, size_bytes=100, extra_args=extra_args
+                )
+                self.assertEqual("--ignore-existing" in rsync_calls[0], protected)
+
+    def test_fetch_fails_if_another_video_took_the_name_meanwhile(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            with self.assertRaisesRegex(tool.ManualToolError, "ya existe otro video"):
+                self.run_fetch(temp_dir, size_bytes=100, remote_stat="999 1")
+
+    def test_fetch_checks_onedrive_before_downloading(self) -> None:
+        def occupy(cfg, name):
+            target = tool.onedrive_video_path(cfg, name)
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"otro")
+
+        with TemporaryDirectory() as temp_dir:
+            with self.assertRaisesRegex(tool.ManualToolError, "Ya existe en OneDrive"):
+                self.run_fetch(temp_dir, size_bytes=100, before=occupy)
+        with TemporaryDirectory() as temp_dir:
+            cfg, name, *_ = self.run_fetch(
+                temp_dir, size_bytes=100, before=occupy, extra_args=("--force",)
+            )
+            self.assertEqual(
+                tool.onedrive_video_path(cfg, name).read_bytes(), b"0" * 100
+            )
+
+    def test_fetch_checks_piero_before_downloading(self) -> None:
+        for code, message in ((0, "Ya existe en Piero"), (255, "No se pudo consultar")):
+            with self.subTest(code=code), TemporaryDirectory() as temp_dir:
+                args = tool.build_parser().parse_args(
+                    ["fetch", "https://example/record/1", "20260917_Titulo (1)_vk"]
+                )
+                with patch.object(
+                    tool, "run_ssh", return_value=CompletedProcess([], code)
+                ), patch.object(tool, "download_vod") as download:
+                    with self.assertRaisesRegex(tool.ManualToolError, message):
+                        tool.cmd_fetch(args, build_cfg(temp_dir))
+                download.assert_not_called()
+
     def test_fetch_registers_manifest_by_default(self) -> None:
         with TemporaryDirectory() as temp_dir:
             cfg, name, *_ = self.run_fetch(temp_dir, size_bytes=100)
@@ -420,6 +449,8 @@ class CmdFetchTests(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, ["ffmpeg"])
 
             with patch.object(
+                tool, "remote_path_exists", return_value=False
+            ), patch.object(
                 tool, "download_vod", side_effect=fake_download
             ) as download, patch.object(
                 tool, "apply_faststart_remux", side_effect=failing_remux
@@ -448,7 +479,9 @@ class CmdFetchTests(unittest.TestCase):
                 path.write_bytes(b"parcial")
                 raise tool.ManualToolError("corte")
 
-            with patch.object(tool, "download_vod", side_effect=interrupted) as download:
+            with patch.object(
+                tool, "remote_path_exists", return_value=False
+            ), patch.object(tool, "download_vod", side_effect=interrupted) as download:
                 for _ in range(2):
                     with self.assertRaises(tool.ManualToolError):
                         tool.cmd_fetch(args, cfg)
